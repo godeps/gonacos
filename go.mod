@@ -7,7 +7,7 @@ require (
 	github.com/higress-group/openapi-to-mcpserver v1.0.0
 	github.com/maximhq/bifrost/core v1.6.2
 	github.com/modelcontextprotocol/go-sdk v1.6.1
-	github.com/nacos-group/nacos-sdk-go/v2 v2.3.5
+	github.com/nacos-group/nacos-sdk-go/v2 v2.3.6
 	github.com/redis/go-redis/v9 v9.21.0
 	golang.org/x/crypto v0.53.0
 	golang.org/x/net v0.56.0

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -26,10 +27,16 @@ func registerAuthRoutes(register func(string, string, http.HandlerFunc), service
 		register(http.MethodGet, base+"/search", h.searchUsers)
 		loginHandler := h.login
 		if throttle != nil {
-			loginHandler = newLoginThrottleMiddleware(throttle, h.login, registry).ServeHTTP
+			loginHandler = newLoginThrottleMiddleware(throttle, h.login, registry, audit).ServeHTTP
 		}
 		register(http.MethodPost, base+"/login", loginHandler)
 	}
+	// The official SDK expects an unwrapped v1 login response.
+	sdkLogin := h.sdkLogin
+	if throttle != nil {
+		sdkLogin = newLoginThrottleMiddleware(throttle, h.sdkLogin, registry, audit).ServeHTTP
+	}
+	register(http.MethodPost, "/v1/auth/users/login", sdkLogin)
 	for _, base := range []string{"/v3/auth/role"} {
 		register(http.MethodPost, base, h.createRole)
 		register(http.MethodDelete, base, h.deleteRole)
@@ -129,7 +136,16 @@ func (h authHandler) searchUsers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h authHandler) login(w http.ResponseWriter, r *http.Request) {
+	h.loginResponse(w, r, false)
+}
+
+func (h authHandler) sdkLogin(w http.ResponseWriter, r *http.Request) {
+	h.loginResponse(w, r, true)
+}
+
+func (h authHandler) loginResponse(w http.ResponseWriter, r *http.Request, sdk bool) {
 	if !parseForm(w, r) {
+		auditLog(h.audit, r, AuditActionLoginFailed, "", "invalid form parameters", AuditResultFailure)
 		return
 	}
 	username := formValue(r, "username")
@@ -152,7 +168,13 @@ func (h authHandler) login(w http.ResponseWriter, r *http.Request) {
 		event.Result = AuditResultSuccess
 		h.audit.Log(event)
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set(auth.AuthorizationHeader, auth.TokenPrefix+result.AccessToken)
+	if sdk {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(result)
+		return
+	}
 	protocol.WriteResult(w, http.StatusOK, map[string]any{
 		"accessToken": result.AccessToken,
 		"tokenTtl":    result.TokenTTL,

@@ -2,17 +2,18 @@
 
 [English](README.md) | [中文](README.zh-CN.md)
 
-GoNacos 是一个用 Go 实现的 Nacos v3 兼容服务端。它实现 Nacos v3 的 HTTP 和 gRPC 协议,因此官方的 `nacos-group/nacos-sdk-go` 客户端以及其他 v3 SDK 无需修改即可对接。你可以把它作为独立二进制运行,也可以作为库嵌入到其他 Go 程序中。
+GoNacos 是用 Go 实现、面向 Nacos v3 HTTP 和 gRPC 协议的配置与服务发现系统。它支持官方 `nacos-group/nacos-sdk-go/v2` 客户端，可以独立运行，也可以作为库嵌入其他 Go 程序。具体兼容范围见文末说明。
 
 ## 特性
 
-- **v3 协议兼容**:HTTP(`/v3/admin`、`/v3/console`、`/v3/client`、`/v3/auth`)和 gRPC(`Request`、`RequestStream`、`BiRequestStream`)对齐 Nacos v3.2.2。
+- **v3 协议兼容**:HTTP(`/v3/admin`、`/v3/console`、`/v3/client`、`/v3/auth`)和 gRPC(`Request`、`RequestStream`、`BiRequestStream`)参考 Nacos v3.2.2。
 - **配置服务**:发布/查询/删除/列表、批量监听、历史、克隆、导入/导出、Beta/Gray 发布。
 - **命名服务**:实例注册/注销、服务列表/发现、订阅推送、健康检查、临时实例租约。
 - **鉴权**:用户、角色、权限,HMAC token 登录,RBAC 授权。
 - **命名空间**:CRUD,默认内置 `public` 命名空间。
 - **集群**:standalone(内嵌 miniredis)或基于 Redis pub/sub 的多节点同步。
 - **AI 注册中心**:prompts、skills、agent specs、MCP servers、A2A agents(Nacos AI 扩展)。
+- **应用接入**:`pkg/client` 单项配置读写，`gonacos config` 命令，`gonacos run` 启动注入。
 - **持久化**:全服务快照/恢复到单一 envelope;周期性保存到 Redis 或磁盘。
 - **可嵌入**:`import "github.com/godeps/gonacos/pkg/server"` 即可在自己进程内跑一个 Nacos 兼容服务。
 
@@ -32,28 +33,37 @@ cd gonacos
 make build
 ```
 
-## 快速开始(二进制)
+## 快速开始（二进制）
 
-```sh
+CLI 默认要求业务请求登录。首次启动设置自己选定的管理员密码，用户名为 `nacos`。
+已有数据继续使用原管理员凭据；启动参数不会重置密码。
+
+```bash
 make build
-./gonacos serve :8848
+read -r -s -p 'Administrator password: ' GONACOS_ADMIN_PASSWORD
+printf '\n'
+export GONACOS_ADMIN_PASSWORD
+./gonacos serve 127.0.0.1:8848
 ```
 
-健康检查:
+控制台：`http://127.0.0.1:8848/v3/console/ui`。健康检查仍可匿名访问。
+长期运行时建议使用密码文件及稳定的签名、加密密钥，具体步骤见[应用配置接入](docs/application-config.md)。
 
-```sh
-curl http://localhost:8848/v3/console/health/liveness
-# {"code":0,"message":"success","data":"ok"}
+另开终端，密码文件填写上面选定的密码：
+
+```bash
+export GONACOS_SERVER=http://127.0.0.1:8848
+export GONACOS_USERNAME=nacos
+./gonacos config publish --data-id app.env --file ./app.env \
+  --password-file /path/to/gonacos.password
+./gonacos run --data-id app.env --format dotenv \
+  --password-file /path/to/gonacos.password -- ./your-app
 ```
 
-通过 curl 或上游 Go SDK 发布/查询配置:
-
-```sh
-curl 'http://localhost:8848/v3/admin/cs/config' \
-  -X POST -H 'Content-Type: application/json' \
-  -d '{"dataId":"app.yml","groupName":"DEFAULT_GROUP","content":"key: value","type":"yaml"}'
-curl 'http://localhost:8848/v3/client/cs/config?dataId=app.yml&groupName=DEFAULT_GROUP'
-```
+`run` 在启动前校验配置，把变量传入应用并返回应用退出码，不对配置执行 shell 求值。
+运行中的进程不会自动更新环境变量；实时变更使用官方 SDK 监听。
+本地开发可显式使用 `--allow-anonymous`。嵌入 API 保持原默认行为，
+需要认证时设置 `WithAuthRequired(true)`。
 
 ## 嵌入到你的程序
 
@@ -63,50 +73,34 @@ curl 'http://localhost:8848/v3/client/cs/config?dataId=app.yml&groupName=DEFAULT
 package main
 
 import (
-	"context"
-	"log"
+    "context"
+    "log"
+    "os"
+    "os/signal"
 
-	"github.com/godeps/gonacos/pkg/config"
-	"github.com/godeps/gonacos/pkg/server"
+    "github.com/godeps/gonacos/pkg/config"
+    "github.com/godeps/gonacos/pkg/server"
 )
 
 func main() {
-	srv, err := server.New(
-		server.WithAddr(":8848"),
-		server.WithRoot("."), // 包含 api/openapi/upstream/ 的目录,用于 501 stub
-	)
-	if err != nil {
-		log.Fatal(err)
-	}
-	go func() {
-		if err := srv.Start(context.Background()); err != nil {
-			log.Printf("serve: %v", err)
-		}
-	}()
-
-	// 三种使用模式:
-
-	// 1. 进程内启 HTTP/gRPC:任何 Nacos v3 SDK 都能访问
-	//    http://localhost:8848 和 gRPC localhost:9848。
-
-	// 2. 直接调用 Service 方法(不走网络):
-	bundle := srv.Services()
-	_ = bundle.Config.Publish(config.PublishRequest{
-		NamespaceID: "public",
-		GroupName:   "DEFAULT_GROUP",
-		DataID:      "app.yml",
-		Content:     "key: value",
-		Type:        "yaml",
-	})
-	item, _ := bundle.Config.Get("public", "DEFAULT_GROUP", "app.yml")
-	log.Printf("config: %s", item.Content)
-
-	// 3. 快照/恢复(备份):
-	env, _ := srv.Snapshot()
-	_ = env // 序列化为 JSON,写入磁盘等
-
-	// 优雅关闭会刷盘快照并关闭资源:
-	// _ = srv.Shutdown(ctx)
+    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+    defer stop()
+    srv, err := server.New(
+        server.WithAddr("127.0.0.1:8848"),
+        server.WithRoot("."),
+        server.WithAuthRequired(true),
+        server.WithAdminPassword(os.Getenv("GONACOS_ADMIN_PASSWORD")),
+        server.WithStrictSnapshot(true),
+    )
+    if err != nil { log.Fatal(err) }
+    // Direct service access is trusted in-process code.
+    err = srv.Services().Config.Publish(config.PublishRequest{
+        NamespaceID: "public", GroupName: "DEFAULT_GROUP",
+        DataID: "app.yml", Content: "log_level: info", Type: "yaml",
+    })
+    if err != nil { log.Fatal(err) }
+    // Start blocks until cancellation and saves state during shutdown.
+    if err := srv.Start(ctx); err != nil { log.Fatal(err) }
 }
 ```
 
@@ -121,7 +115,10 @@ func main() {
 | `WithRedisAddr(addr)` | `""`(内嵌) | Redis 地址。空 = 内嵌 miniredis(standalone)。非空 = 外部 Redis + 集群同步。 |
 | `WithDataDir(dir)` | `<root>/.gonacos/data` | 内嵌 Redis 磁盘 dump 目录。`WithRedisAddr` 设置时忽略。 |
 | `WithSnapshotInterval(d)` | `30s` | 周期性快照保存间隔。 |
-| `WithRoot(root)` | `.` | 项目根目录,用于 OpenAPI 契约枚举(为未实现端点注册 501 stub)。 |
+| `WithRoot(root)` | `.` | 项目根目录,用于 OpenAPI 接口枚举(为未实现端点注册 501 stub)。 |
+| `WithAuthRequired(bool)` | 嵌入默认 `false`，CLI 默认 `true` | 普通 HTTP/gRPC 业务认证，单项配置按资源授权。 |
+| `WithAdminPassword(password)` | 无 | 新实例管理员密码；严格模式首次启动必须提供。 |
+| `WithSnapshotEncryptionKey(key)` | 不加密 | 原始 32 字节 AES-GCM 密钥，加密 Redis 和磁盘快照。 |
 | `WithAuthSecret(secret)` | 每进程随机 | HMAC-SHA256 token 签名密钥。多节点集群必须设置相同密钥,才能互相校验 token。 |
 | `WithTLS(certFile, keyFile)` | `""`(明文) | PEM 编码的证书 + 私钥,HTTP 和 gRPC 同时启用 TLS。gRPC 通过 ALPN 协商 HTTP/2。 |
 | `WithLogger(l)` | stderr 经 `log` 输出 | 注入结构化日志(zap、zerolog、slog),包装成 `Logger` 接口即可。 |
@@ -139,6 +136,9 @@ func main() {
 | `GONACOS_REDIS_ADDR` | `WithRedisAddr` |
 | `GONACOS_DATA_DIR` | `WithDataDir` |
 | `GONACOS_SNAPSHOT_INTERVAL` | `WithSnapshotInterval` |
+| `GONACOS_AUTH_REQUIRED` | 嵌入 API 的 `WithAuthRequired`；CLI 使用显式策略 |
+| `GONACOS_ADMIN_PASSWORD` | `WithAdminPassword` |
+| `GONACOS_SNAPSHOT_ENCRYPTION_KEY` | `WithSnapshotEncryptionKey`，标准 Base64 编码的 32 字节密钥 |
 | `GONACOS_AUTH_SECRET` | `WithAuthSecret` |
 | `GONACOS_TLS_CERT_FILE` + `GONACOS_TLS_KEY_FILE` | `WithTLS` |
 | `GONACOS_STRICT_SNAPSHOT` | `WithStrictSnapshot`(`1`/`true`/`yes` 启用) |
@@ -147,9 +147,9 @@ func main() {
 | `GONACOS_HTTP_WRITE_TIMEOUT` | `WithHTTPWriteTimeout` |
 | `GONACOS_HTTP_IDLE_TIMEOUT` | `WithHTTPIdleTimeout` |
 
-## 生产硬化
+## 运行保护
 
-gonacos 内置面向公网部署的保护。默认配置不会破坏现有嵌入场景——生产环境请通过选项或环境变量开启。
+CLI 默认要求认证并检查快照恢复错误；嵌入模式保留兼容默认。其他运行保护可通过选项或环境变量配置。
 
 - **按 IP 限流**(`WithHTTPRateLimit`):基于 `golang.org/x/time/rate` 的令牌桶。支持 `X-Forwarded-For`,7 层代理后也能按真实客户端分桶。每 5 分钟清理空闲桶,防止伪造 IP 攻击下桶数无限增长。SDK 单客户端流量低,`100 rps / 200 burst` 即足够。
 - **请求体上限**(`WithHTTPMaxBody`,默认 10 MiB):用 `http.MaxBytesReader` 包裹请求体,超限返回 413,防止 OOM。
@@ -166,6 +166,7 @@ gonacos/
   cmd/gonacos-contract/ 契约 manifest 生成/校验工具
   pkg/server/           可嵌入服务(New、Start、Shutdown、Services)
   pkg/app/              HTTP handler 与 gRPC adapter 组装
+  pkg/client/           HTTP client and environment parsing
   pkg/config/           配置服务
   pkg/naming/           服务发现与实例健康
   pkg/namespace/        命名空间服务

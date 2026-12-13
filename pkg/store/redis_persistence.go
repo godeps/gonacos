@@ -54,13 +54,14 @@ type RedisPersistence struct {
 	// in a default deployment.
 	hmacKey []byte
 
-	// saveMu serializes Save calls so the periodic ticker and a shutdown
-	// Save cannot trip over each other's rotation/write. Without this,
-	// stopPeriodic closes the done channel but does not wait for an
-	// in-flight Save to finish — the goroutine only observes the channel
-	// after Save returns. A Save started by the ticker and a Save started
-	// by Shutdown could then race on rotateDumpFile, leaving snapshot.1
-	// missing while snapshot.2 holds the prior snapshot.
+	// encryption is optional. It protects the same stored bytes in Redis
+	// and on disk; the HMAC, when enabled, authenticates those ciphertext
+	// bytes. The cipher is immutable after construction.
+	encryptionMu sync.RWMutex
+	encryption   *snapshotEncryption
+
+	// saveMu serializes Save and Load so snapshot writes, disk rotation,
+	// and restoring/repopulating the Redis value cannot interleave.
 	saveMu sync.Mutex
 }
 
@@ -166,9 +167,10 @@ func (p *RedisPersistence) recordLoadResult(result string) {
 
 // Save snapshots all registered services and writes the envelope to the Redis
 // key. When dumpPath is set, the envelope is also written to disk so the
-// embedded Redis can be repopulated on next startup. Concurrent Save calls
-// are serialized by saveMu so the periodic ticker and a shutdown Save cannot
-// interleave their rotation/write steps.
+// embedded Redis can be repopulated on next startup. If SetEncryptionKey was
+// called, both destinations receive the same AES-256-GCM envelope. Concurrent
+// Save calls are serialized so periodic and shutdown saves cannot interleave
+// their rotation/write steps.
 func (p *RedisPersistence) Save(ctx context.Context) error {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
@@ -184,6 +186,11 @@ func (p *RedisPersistence) Save(ctx context.Context) error {
 		p.recordSaveResult("failure", time.Since(start))
 		return fmt.Errorf("marshal envelope: %w", err)
 	}
+	data, err = p.encryptSnapshot(data)
+	if err != nil {
+		p.recordSaveResult("failure", time.Since(start))
+		return fmt.Errorf("encrypt snapshot: %w", err)
+	}
 	if err := p.client.Set(ctx, snapshotKey, data, 0).Err(); err != nil {
 		p.recordSaveResult("failure", time.Since(start))
 		return fmt.Errorf("redis set snapshot: %w", err)
@@ -196,11 +203,10 @@ func (p *RedisPersistence) Save(ctx context.Context) error {
 			p.recordSaveResult("failure", time.Since(start))
 			return fmt.Errorf("write dump: %w", err)
 		}
-		// Write the HMAC after the dump is in place. A missing .hmac
-		// file on Load is treated as "skip verification" (above), so a
-		// crash between writing the dump and writing the HMAC still
-		// yields a loadable snapshot — just unverified. The next Save
-		// will write both atomically from the operator's perspective.
+		// Authenticate the actual stored bytes, including the encryption
+		// envelope when enabled. The dump and its HMAC are replaced
+		// separately: a crash between writes can leave a stale HMAC and
+		// Load will reject that pair instead of trusting it.
 		if len(p.hmacKey) > 0 {
 			if err := writeHMACFile(p.dumpPath, p.hmacKey, data); err != nil {
 				p.recordSaveResult("failure", time.Since(start))
@@ -215,7 +221,10 @@ func (p *RedisPersistence) Save(ctx context.Context) error {
 // Load reads the envelope from the Redis key and restores all registered
 // services. If the Redis key is missing and dumpPath is set, the envelope is
 // loaded from disk and pushed into Redis so subsequent reads find it. A
-// missing snapshot (fresh start) is not an error.
+// missing snapshot (fresh start) is not an error. An existing empty, malformed,
+// or unauthenticatable encrypted snapshot is an error and is never restored or
+// copied from disk into Redis. Valid legacy plaintext remains readable even
+// when encryption is enabled; Save converts the current snapshot to ciphertext.
 //
 // When an HMAC key is configured (via SetHMACKey) and a sibling .hmac file
 // exists alongside the dump, the dump's HMAC is verified before
@@ -225,6 +234,10 @@ func (p *RedisPersistence) Save(ctx context.Context) error {
 // verification and loads as before — only a present-but-mismatched HMAC
 // is a failure, so rolling out the key never breaks existing deployments.
 func (p *RedisPersistence) Load(ctx context.Context) error {
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+
+	fromDisk := false
 	data, err := p.client.Get(ctx, snapshotKey).Bytes()
 	if err == redis.Nil {
 		if p.dumpPath == "" {
@@ -249,27 +262,32 @@ func (p *RedisPersistence) Load(ctx context.Context) error {
 			p.recordLoadResult("failure")
 			return err
 		}
-		// Repopulate Redis so future loads hit the cache.
-		if setErr := p.client.Set(ctx, snapshotKey, data, 0).Err(); setErr != nil {
-			p.recordLoadResult("failure")
-			return fmt.Errorf("redis set snapshot from dump: %w", setErr)
-		}
+		fromDisk = true
 	} else if err != nil {
 		p.recordLoadResult("failure")
 		return fmt.Errorf("redis get snapshot: %w", err)
 	}
-	if len(data) == 0 {
-		p.recordLoadResult("success")
-		return nil
+	plaintext, err := p.decryptSnapshot(data)
+	if err != nil {
+		p.recordLoadResult("failure")
+		return fmt.Errorf("decode snapshot: %w", err)
 	}
 	var env Envelope
-	if err := json.Unmarshal(data, &env); err != nil {
+	if err := json.Unmarshal(plaintext, &env); err != nil {
 		p.recordLoadResult("failure")
 		return fmt.Errorf("unmarshal envelope: %w", err)
 	}
 	if err := p.coord.Restore(&env); err != nil {
 		p.recordLoadResult("failure")
 		return fmt.Errorf("restore: %w", err)
+	}
+	if fromDisk {
+		// Cache only a validated snapshot. Preserve the stored representation
+		// so encrypted dumps never become plaintext Redis values after loading.
+		if setErr := p.client.Set(ctx, snapshotKey, data, 0).Err(); setErr != nil {
+			p.recordLoadResult("failure")
+			return fmt.Errorf("redis set snapshot from dump: %w", setErr)
+		}
 	}
 	p.recordLoadResult("success")
 	return nil

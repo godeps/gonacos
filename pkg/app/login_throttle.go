@@ -129,6 +129,7 @@ func (l *LoginThrottle) cleanup() {
 // loginThrottleMiddleware wraps the login handler with brute-force protection.
 // A locked (ip, username) pair receives 429 with Retry-After.
 type loginThrottleMiddleware struct {
+	audit     AuditLogger
 	throttle  *LoginThrottle
 	next      http.HandlerFunc
 	registry  *observability.Registry
@@ -137,11 +138,14 @@ type loginThrottleMiddleware struct {
 	loginLock *observability.Counter
 }
 
-func newLoginThrottleMiddleware(throttle *LoginThrottle, next http.HandlerFunc, registry *observability.Registry) http.Handler {
+func newLoginThrottleMiddleware(throttle *LoginThrottle, next http.HandlerFunc, registry *observability.Registry, audit ...AuditLogger) http.Handler {
 	if throttle == nil {
 		return next
 	}
 	mw := &loginThrottleMiddleware{throttle: throttle, next: next, registry: registry}
+	if len(audit) != 0 {
+		mw.audit = audit[0]
+	}
 	if registry != nil {
 		mw.loginOK = registry.Counter("gonacos_login_attempts_total", map[string]string{"result": "success"})
 		mw.loginFail = registry.Counter("gonacos_login_attempts_total", map[string]string{"result": "failure"})
@@ -152,12 +156,18 @@ func newLoginThrottleMiddleware(throttle *LoginThrottle, next http.HandlerFunc, 
 
 func (m *loginThrottleMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
+		auditLog(m.audit, r, AuditActionLoginFailed, "", "invalid form parameters", AuditResultFailure)
 		return
 	}
 	username := formValue(r, "username")
 	ip := clientIPForLimit(r)
 
 	if locked, retryAfter := m.throttle.isLocked(ip, username); locked {
+		if m.audit != nil {
+			event := withAuditUser(r, AuditActionLoginFailed, username)
+			event.Result, event.Detail = AuditResultFailure, "account temporarily locked"
+			m.audit.Log(event)
+		}
 		secs := int(retryAfter.Seconds())
 		if secs < 1 {
 			secs = 1

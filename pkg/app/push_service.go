@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/godeps/gonacos/pkg/auth"
 	configsvc "github.com/godeps/gonacos/pkg/config"
 	namingsvc "github.com/godeps/gonacos/pkg/naming"
 	"github.com/godeps/gonacos/pkg/observability"
@@ -36,15 +37,21 @@ type PushService struct {
 	config   *configsvc.Service
 	naming   *namingsvc.Service
 
-	mu                    sync.RWMutex
-	configSubs            map[string]map[string]bool // configKey -> set of connectionIDs
-	serviceSubs           map[string]map[string]bool // serviceKey -> set of connectionIDs
-	connectionConfigSubs  map[string]map[string]bool // connectionID -> set of configKeys
-	connectionServiceSubs map[string]map[string]bool // connectionID -> set of serviceKeys
-	configPushAllowed     func(connectionID, namespaceID, groupName, dataID string) bool
-	onUnregister          func(connectionID string)
+	mu                       sync.RWMutex
+	configSubs               map[string]map[string]bool // configKey -> set of connectionIDs
+	serviceSubs              map[string]map[string]bool // serviceKey -> set of connectionIDs
+	connectionConfigSubs     map[string]map[string]bool // connectionID -> set of configKeys
+	configSubscriptionScopes map[string]map[string]configSubscriptionScope
+	connectionServiceSubs    map[string]map[string]bool // connectionID -> set of serviceKeys
+	configPushAllowed        func(connectionID, namespaceID, groupName, dataID string) bool
+	servicePushAllowed       func(connectionID, namespaceID, groupName, serviceName string) bool
+	onUnregister             func(connectionID string)
 
 	metrics *pushMetrics
+}
+
+type configSubscriptionScope struct {
+	namespaceID, groupName, dataID string
 }
 
 // pushMetrics holds the observability handles for the push path. Nil when no
@@ -95,13 +102,14 @@ func NewPushService(registry *grpc.ConnectionRegistry, config *configsvc.Service
 		return nil
 	}
 	p := &PushService{
-		registry:              registry,
-		config:                config,
-		naming:                naming,
-		configSubs:            map[string]map[string]bool{},
-		serviceSubs:           map[string]map[string]bool{},
-		connectionConfigSubs:  map[string]map[string]bool{},
-		connectionServiceSubs: map[string]map[string]bool{},
+		registry:                 registry,
+		config:                   config,
+		naming:                   naming,
+		configSubs:               map[string]map[string]bool{},
+		serviceSubs:              map[string]map[string]bool{},
+		connectionConfigSubs:     map[string]map[string]bool{},
+		configSubscriptionScopes: map[string]map[string]configSubscriptionScope{},
+		connectionServiceSubs:    map[string]map[string]bool{},
 	}
 	registry.SetOnUnregister(p.removeClientSubscriptions)
 	return p
@@ -117,6 +125,12 @@ func (p *PushService) ConnectionRegistry() *grpc.ConnectionRegistry {
 // after a token is revoked. Configure it before serving requests.
 func (p *PushService) SetConfigPushAuthorizer(allowed func(connectionID, namespaceID, groupName, dataID string) bool) {
 	p.configPushAllowed = allowed
+}
+
+// SetServicePushAuthorizer checks naming notification access at send time.
+// Configure it before serving requests.
+func (p *PushService) SetServicePushAuthorizer(allowed func(connectionID, namespaceID, groupName, serviceName string) bool) {
+	p.servicePushAllowed = allowed
 }
 
 // SetOnUnregister releases connection-scoped authentication state.
@@ -158,9 +172,17 @@ func (p *PushService) TrackConfigSubscription(connectionID, namespaceID, groupNa
 			p.connectionConfigSubs[connectionID] = map[string]bool{}
 		}
 		p.connectionConfigSubs[connectionID][ck] = true
+		if p.configSubscriptionScopes[connectionID] == nil {
+			p.configSubscriptionScopes[connectionID] = make(map[string]configSubscriptionScope)
+		}
+		p.configSubscriptionScopes[connectionID][ck] = configSubscriptionScope{namespaceID, groupName, dataID}
 	} else {
 		p.removeSub(p.configSubs, ck, connectionID)
 		p.removeSub(p.connectionConfigSubs, connectionID, ck)
+		delete(p.configSubscriptionScopes[connectionID], ck)
+		if len(p.configSubscriptionScopes[connectionID]) == 0 {
+			delete(p.configSubscriptionScopes, connectionID)
+		}
 	}
 	p.refreshSubGaugesLocked()
 }
@@ -217,6 +239,7 @@ func (p *PushService) removeClientSubscriptions(connectionID string) {
 		p.removeSub(p.configSubs, ck, connectionID)
 	}
 	delete(p.connectionConfigSubs, connectionID)
+	delete(p.configSubscriptionScopes, connectionID)
 	for sk := range p.connectionServiceSubs[connectionID] {
 		p.removeSub(p.serviceSubs, sk, connectionID)
 	}
@@ -236,26 +259,33 @@ func (p *PushService) notifyConfigChange(namespaceID, groupName, dataID string) 
 		return
 	}
 	ck := configKey(namespaceID, groupName, dataID)
+	type subscriber struct {
+		connectionID string
+		scope        configSubscriptionScope
+	}
 	p.mu.RLock()
-	connections := make([]string, 0, len(p.configSubs[ck]))
+	subscribers := make([]subscriber, 0, len(p.configSubs[ck]))
 	for connectionID := range p.configSubs[ck] {
-		connections = append(connections, connectionID)
+		scope, ok := p.configSubscriptionScopes[connectionID][ck]
+		if !ok {
+			scope = configSubscriptionScope{normalizeNamespace(namespaceID), groupName, dataID}
+		}
+		subscribers = append(subscribers, subscriber{connectionID, scope})
 	}
 	p.mu.RUnlock()
-	if len(connections) == 0 {
-		return
-	}
-	payload := buildConfigChangeNotify(namespaceID, groupName, dataID)
-	sent := 0
-	for _, connectionID := range connections {
-		if p.configPushAllowed != nil && !p.configPushAllowed(connectionID, namespaceID, groupName, dataID) {
+	sent := int64(0)
+	for _, sub := range subscribers {
+		if p.configPushAllowed != nil && !p.configPushAllowed(sub.connectionID, namespaceID, groupName, dataID) {
 			continue
 		}
-		p.registry.Push(connectionID, payload)
+		// The SDK uses its original tenant in the local cache key. For the
+		// public namespace, an empty tenant and "public" must both work.
+		payload := buildConfigChangeNotifyForTenant(sub.scope.namespaceID, sub.scope.groupName, sub.scope.dataID)
+		p.registry.Push(sub.connectionID, payload)
 		sent++
 	}
 	if p.metrics != nil {
-		p.metrics.pushConfigTotal.Add(int64(sent))
+		p.metrics.pushConfigTotal.Add(sent)
 	}
 }
 
@@ -280,17 +310,22 @@ func (p *PushService) notifyServiceChange(namespaceID, groupName, serviceName st
 	if err != nil {
 		return
 	}
+	sent := int64(0)
 	for _, connectionID := range connections {
+		if p.servicePushAllowed != nil && !p.servicePushAllowed(connectionID, namespaceID, groupName, serviceName) {
+			continue
+		}
 		p.registry.Push(connectionID, payload)
+		sent++
 	}
 	if p.metrics != nil {
-		p.metrics.pushServiceTotal.Add(int64(len(connections)))
+		p.metrics.pushServiceTotal.Add(sent)
 	}
 }
 
 // configKey returns a stable string key for a config subscription.
 func configKey(namespaceID, groupName, dataID string) string {
-	return strings.Join([]string{normalizeNamespace(namespaceID), groupName, dataID}, ":")
+	return auth.ConfigResource(namespaceID, groupName, dataID)
 }
 
 // serviceKey returns a stable string key for a service subscription.
@@ -308,10 +343,14 @@ func normalizeNamespace(n string) string {
 // buildConfigChangeNotify constructs the ConfigChangeNotifyRequest payload
 // that the SDK expects on the BiRequestStream.
 func buildConfigChangeNotify(namespaceID, groupName, dataID string) grpc.Payload {
+	return buildConfigChangeNotifyForTenant(normalizeNamespace(namespaceID), groupName, dataID)
+}
+
+func buildConfigChangeNotifyForTenant(namespaceID, groupName, dataID string) grpc.Payload {
 	body := map[string]any{
 		"group":     groupName,
 		"dataId":    dataID,
-		"tenant":    normalizeNamespace(namespaceID),
+		"tenant":    namespaceID,
 		"module":    "config",
 		"requestId": nextPushID(),
 	}

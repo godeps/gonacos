@@ -469,4 +469,3 @@ func TestOpsLogLevelSetterReturnsFalse(t *testing.T) {
 		t.Fatalf("status = %d, want 501. body=%s", rec.Code, rec.Body.String())
 	}
 }
-

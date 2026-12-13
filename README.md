@@ -2,10 +2,10 @@
 
 [English](README.md) | [中文](README.zh-CN.md)
 
-GoNacos is a Nacos v3-compatible server implemented in Go. It speaks the
-Nacos v3 HTTP and gRPC wire protocols, so the official `nacos-group/nacos-sdk-go`
-client and other v3 SDKs work against it unmodified. Run it as a binary, or
-embed it as a library inside another Go program.
+GoNacos is a Go configuration and service-discovery server targeting the
+Nacos v3 HTTP and gRPC protocols. It supports the official
+`nacos-group/nacos-sdk-go/v2` client. Run it as a binary or embed it in
+another Go program; see Compatibility below for the supported scope.
 
 ## Features
 
@@ -22,6 +22,8 @@ embed it as a library inside another Go program.
   via pub/sub.
 - **AI registry**: prompts, skills, agent specs, MCP servers, A2A agents
   (Nacos AI extension).
+- **Application access**: independent `pkg/client`, `gonacos config` commands,
+  and `gonacos run` startup environment injection.
 - **Persistence**: snapshot/restore all services to a single envelope; periodic
   save to Redis or disk.
 - **Embeddable**: import `github.com/godeps/gonacos/pkg/server` and run a
@@ -45,26 +47,39 @@ make build
 
 ## Quick start (server binary)
 
-```sh
+The server CLI requires authenticated business requests by default. Set your
+administrator password on the first start. Existing snapshots keep their own
+administrator credentials. The login name is `nacos`.
+
+```bash
 make build
-./gonacos serve :8848
+read -r -s -p 'Administrator password: ' GONACOS_ADMIN_PASSWORD
+printf '\n'
+export GONACOS_ADMIN_PASSWORD
+./gonacos serve 127.0.0.1:8848
 ```
 
-Health check:
+The console is at `http://127.0.0.1:8848/v3/console/ui`; health probes remain
+public. For repeatable deployments, use credential files and stable signing
+and snapshot keys as described in [Application configuration](docs/application-config.md).
 
-```sh
-curl http://localhost:8848/v3/console/health/liveness
-# {"code":0,"message":"success","data":"ok"}
+From another terminal, using a password file containing your chosen password:
+
+```bash
+export GONACOS_SERVER=http://127.0.0.1:8848
+export GONACOS_USERNAME=nacos
+./gonacos config publish --data-id app.env --file ./app.env \
+  --password-file /path/to/gonacos.password
+./gonacos run --data-id app.env --format dotenv \
+  --password-file /path/to/gonacos.password -- ./your-app
 ```
 
-Publish and query a config (curl, or use the upstream Go SDK):
-
-```sh
-curl 'http://localhost:8848/v3/admin/cs/config' \
-  -X POST -H 'Content-Type: application/json' \
-  -d '{"dataId":"app.yml","groupName":"DEFAULT_GROUP","content":"key: value","type":"yaml"}'
-curl 'http://localhost:8848/v3/client/cs/config?dataId=app.yml&groupName=DEFAULT_GROUP'
-```
+`run` validates configuration before starting the child process, injects
+variables without shell evaluation, and preserves the application's exit code.
+Changes to remote configuration require a restart of this process; use the
+upstream SDK's listener API for live updates. `--allow-anonymous` is an explicit
+local-development option. The embedding API keeps its previous default unless
+`WithAuthRequired(true)` is selected.
 
 ## Embed in your program
 
@@ -74,50 +89,34 @@ Import `github.com/godeps/gonacos/pkg/server` and construct a `*server.Server`:
 package main
 
 import (
-	"context"
-	"log"
+    "context"
+    "log"
+    "os"
+    "os/signal"
 
-	"github.com/godeps/gonacos/pkg/config"
-	"github.com/godeps/gonacos/pkg/server"
+    "github.com/godeps/gonacos/pkg/config"
+    "github.com/godeps/gonacos/pkg/server"
 )
 
 func main() {
-	srv, err := server.New(
-		server.WithAddr(":8848"),
-		server.WithRoot("."), // dir containing api/openapi/upstream/ for 501 stubs
-	)
-	if err != nil {
-		log.Fatal(err)
-	}
-	go func() {
-		if err := srv.Start(context.Background()); err != nil {
-			log.Printf("serve: %v", err)
-		}
-	}()
-
-	// Three usage modes:
-
-	// 1. HTTP/gRPC in-process: any Nacos v3 SDK can reach
-	//    http://localhost:8848 and gRPC at localhost:9848.
-
-	// 2. Direct service call (no network hop):
-	bundle := srv.Services()
-	_ = bundle.Config.Publish(config.PublishRequest{
-		NamespaceID: "public",
-		GroupName:   "DEFAULT_GROUP",
-		DataID:      "app.yml",
-		Content:     "key: value",
-		Type:        "yaml",
-	})
-	item, _ := bundle.Config.Get("public", "DEFAULT_GROUP", "app.yml")
-	log.Printf("config: %s", item.Content)
-
-	// 3. Snapshot/restore for backup:
-	env, _ := srv.Snapshot()
-	_ = env // marshal to JSON, write to disk, etc.
-
-	// Graceful shutdown flushes the snapshot and closes resources:
-	// _ = srv.Shutdown(ctx)
+    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+    defer stop()
+    srv, err := server.New(
+        server.WithAddr("127.0.0.1:8848"),
+        server.WithRoot("."),
+        server.WithAuthRequired(true),
+        server.WithAdminPassword(os.Getenv("GONACOS_ADMIN_PASSWORD")),
+        server.WithStrictSnapshot(true),
+    )
+    if err != nil { log.Fatal(err) }
+    // Direct service access is trusted in-process code.
+    err = srv.Services().Config.Publish(config.PublishRequest{
+        NamespaceID: "public", GroupName: "DEFAULT_GROUP",
+        DataID: "app.yml", Content: "log_level: info", Type: "yaml",
+    })
+    if err != nil { log.Fatal(err) }
+    // Start blocks until cancellation and saves state during shutdown.
+    if err := srv.Start(ctx); err != nil { log.Fatal(err) }
 }
 ```
 
@@ -133,6 +132,9 @@ Options (`server.With*`):
 | `WithDataDir(dir)` | `<root>/.gonacos/data` | Directory for the embedded Redis disk dump. Ignored when `WithRedisAddr` is set. |
 | `WithSnapshotInterval(d)` | `30s` | Periodic snapshot save interval. |
 | `WithRoot(root)` | `.` | Project root for OpenAPI contract enumeration (501 stubs for unimplemented endpoints). |
+| `WithAuthRequired(bool)` | embedding `false`; CLI `true` | Authenticate HTTP/gRPC business requests and authorize individual configurations by resource. |
+| `WithAdminPassword(password)` | unset | Initial administrator password; required for a new auth-required instance. |
+| `WithSnapshotEncryptionKey(key)` | unset | Raw 32-byte AES-GCM key for Redis and disk snapshots. |
 | `WithAuthSecret(secret)` | random per-process | HMAC-SHA256 token signing secret. **Set this** when running multiple nodes that must verify each other's tokens. |
 | `WithTLS(certFile, keyFile)` | `""` (plaintext) | PEM-encoded cert + key for TLS on both HTTP and gRPC. gRPC negotiates HTTP/2 via ALPN. |
 | `WithLogger(l)` | stderr via `log` | Plug in a structured logger (zap, zerolog, slog) by wrapping it to match the `Logger` interface. Custom loggers are responsible for their own level filtering; use `WithLogLevel` for the default stderr logger. |
@@ -156,6 +158,9 @@ Environment variable fallbacks (used when the corresponding option is not set):
 | `GONACOS_REDIS_ADDR` | `WithRedisAddr` |
 | `GONACOS_DATA_DIR` | `WithDataDir` |
 | `GONACOS_SNAPSHOT_INTERVAL` | `WithSnapshotInterval` |
+| `GONACOS_AUTH_REQUIRED` | `WithAuthRequired` for embedders; CLI chooses its policy explicitly |
+| `GONACOS_ADMIN_PASSWORD` | `WithAdminPassword` |
+| `GONACOS_SNAPSHOT_ENCRYPTION_KEY` | `WithSnapshotEncryptionKey`, standard Base64 encoding of 32 bytes |
 | `GONACOS_AUTH_SECRET` | `WithAuthSecret` |
 | `GONACOS_TLS_CERT_FILE` + `GONACOS_TLS_KEY_FILE` | `WithTLS` |
 | `GONACOS_STRICT_SNAPSHOT` | `WithStrictSnapshot` (`1`/`true`/`yes` to enable) |
@@ -175,9 +180,9 @@ Environment variable fallbacks (used when the corresponding option is not set):
 
 ## Production hardening
 
-gonacos ships with built-in protection for internet-facing deployments. None
-of these are on by default in a way that would break existing embeddings —
-configure them via options or env vars when running in production.
+The CLI enables authentication and strict snapshot loading by default.
+Embedding defaults remain compatible. Configure the additional protections
+below through options or environment variables for your deployment.
 
 - **Per-IP rate limiting** (`WithHTTPRateLimit`): token-bucket limiter using
   `golang.org/x/time/rate`. Honors `X-Forwarded-For` so deployments behind a
@@ -261,6 +266,7 @@ gonacos/
   cmd/gonacos-contract/ contract manifest generator/verifier
   pkg/server/           embeddable server (New, Start, Shutdown, Services)
   pkg/app/              HTTP handler and gRPC adapter assembly
+  pkg/client/           HTTP client and environment parsing
   pkg/config/           configuration service
   pkg/naming/           service discovery and instance health
   pkg/namespace/        namespace service

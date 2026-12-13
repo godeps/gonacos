@@ -7,7 +7,6 @@ export
 GONACOS_ADDR ?= :8848
 GONACOS_DATA_DIR ?= .gonacos/data
 GONACOS_PID_FILE ?= .gonacos/gonacos.pid
-GONACOS_AUTH_SECRET ?= dev-gonacos-secret
 VITE_BASE_PATH ?= ./
 
 # Build the React SPA (Vite) into pkg/web/console-ui/dist/ for go:embed.
@@ -69,11 +68,11 @@ free-run-port:
 setup: deps build
 	@echo "Setup complete."
 	@echo "  Start server:  make run     (background, PID file)"
-	@echo "  Or:            make dev     (foreground)"
+	@echo "  First start:   set GONACOS_ADMIN_PASSWORD to your chosen password"
 	@echo "  Listen addr:   $(GONACOS_ADDR)"
 	@echo "  Data dir:      $(GONACOS_DATA_DIR)"
 	@echo "  Console UI:    http://localhost:8848/v3/console/ui"
-	@echo "  Default login: nacos / nacos"
+	@echo "  Login: nacos / your configured administrator password"
 
 # Start server in the background with a PID file. Ctrl-C (SIGINT) is
 # delivered to the whole process group, so gonacos shuts down via its
@@ -89,7 +88,7 @@ run: build runtime-dirs free-run-port
 	trap 'kill "$$pid" 2>/dev/null; rm -f "$(GONACOS_PID_FILE)"' EXIT INT TERM; \
 	echo "gonacos started (pid $$pid, listening on $(GONACOS_ADDR))"; \
 	echo "Console UI: http://localhost:$$PORT/v3/console/ui"; \
-	echo "Default login: nacos / nacos"; \
+	echo "Login: nacos / your configured administrator password"; \
 	echo "Stop with: make stop (or Ctrl-C)"; \
 	wait "$$pid"
 
@@ -143,7 +142,7 @@ help:
 	@echo ""
 	@echo "Quick start (embedded Redis, local data):"
 	@echo "  make setup       # one-time: deps + build"
-	@echo "  make run         # start in background (PID file)"
+	@echo "  make run         # start with GONACOS_ADMIN_PASSWORD configured"
 	@echo "  make dev         # start in foreground"
 	@echo "  make stop        # stop background server"
 	@echo ""

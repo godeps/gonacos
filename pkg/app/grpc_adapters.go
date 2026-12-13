@@ -374,7 +374,9 @@ func (c configGRPCAdapter) BatchListenFromGRPC(body []byte, connectionID, client
 		return nil, fmt.Errorf("invalid batch listen request: %w", err)
 	}
 	contexts := make([]configsvc.ConfigListenContext, 0, len(req.ConfigListenContexts))
+	sdkScopes := make(map[string]configSubscriptionScope, len(req.ConfigListenContexts))
 	for _, ctx := range req.ConfigListenContexts {
+		sdkScopes[configKey(ctx.Tenant, ctx.Group, ctx.DataID)] = configSubscriptionScope{ctx.Tenant, ctx.Group, ctx.DataID}
 		contexts = append(contexts, configsvc.ConfigListenContext{
 			Group:  ctx.Group,
 			Md5:    ctx.Md5,
@@ -388,10 +390,11 @@ func (c configGRPCAdapter) BatchListenFromGRPC(body []byte, connectionID, client
 	changed := c.service.BatchListen(clientIP, contexts)
 	out := make([]map[string]string, 0, len(changed))
 	for _, cfg := range changed {
+		scope := sdkScopes[configKey(cfg.Namespace, cfg.Group, cfg.DataID)]
 		out = append(out, map[string]string{
-			"group":  cfg.Group,
-			"dataId": cfg.DataID,
-			"tenant": cfg.Namespace,
+			"group":  scope.groupName,
+			"dataId": scope.dataID,
+			"tenant": scope.namespaceID,
 		})
 	}
 	return map[string]any{"changedConfigs": out}, nil

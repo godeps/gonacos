@@ -8,26 +8,37 @@ in production and development.
 
 GoNacos is configured through command-line flags and environment variables.
 There is no external config file; the server is intentionally minimal so the
-full configuration surface is visible in `gonacos serve --help`.
+common CLI options are visible in `gonacos serve --help`; additional embedding
+and environment options are listed in the README.
 
 ### Startup modes
 
 ```
 gonacos version                # print build version
-gonacos serve [addr]           # start HTTP + gRPC servers
+gonacos serve [flags] [addr]   # start authenticated HTTP + gRPC servers
+gonacos config get|publish|delete [flags]
+gonacos run [flags] -- command [arguments...]
 ```
 
 The default HTTP listen address is `:8848`. The gRPC server follows the
 Nacos convention of HTTP port + 1000 (e.g. `8848` → `9848`).
 
+The CLI requires an administrator password on a fresh data directory and
+refuses to start after a snapshot restore error. See
+[Application configuration](application-config.md) for credential files,
+scoped application accounts, snapshot encryption, and migration details.
+The library default remains compatible unless `WithAuthRequired(true)` is set.
+
 ### Environment variables
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `GONACOS_ADDR` | `:8848` | HTTP listen address |
+| `GONACOS_ADDR` | `:8848` | Makefile listen address; the binary uses its positional address |
 | `GONACOS_LOG_LEVEL` | `INFO` | Process log level (case-insensitive: `DEBUG`, `INFO`, `WARN`, `ERROR`; unknown values default to `INFO`). `WARN` suppresses INFO lines; `ERROR` suppresses both INFO and WARN. Only affects the default stderr logger; a custom logger passed via `WithLogger` is responsible for its own filtering. |
-| `GONACOS_ROOT` | `.` | Working directory for contract files |
 | `GONACOS_REDIS_ADDR` | (unset) | Redis address for storage and multi-node sync. When set, the process uses the external Redis for both snapshot persistence (key `gonacos:snapshot`) and pub/sub sync. When unset, the process starts an embedded miniredis for in-process persistence with a disk-backed dump, and runs in standalone mode (no cross-node sync). |
+| `GONACOS_ADMIN_PASSWORD` | (unset) | Chosen password for a new administrator; does not replace restored credentials. |
+| `GONACOS_AUTH_SECRET` | random per process | Stable token signing key; share across cluster nodes. |
+| `GONACOS_SNAPSHOT_ENCRYPTION_KEY` | (unset) | Standard Base64-encoded 32-byte AES-GCM snapshot key. |
 | `GONACOS_DATA_DIR` | `<root>/.gonacos/data` | Directory for the embedded Redis disk dump (`snapshot.json`). Only used in standalone (embedded) mode. |
 | `GONACOS_SNAPSHOT_INTERVAL` | `30s` | Interval for periodic snapshot saves. Go duration syntax (e.g. `10s`, `2m`). |
 | `GONACOS_HTTP_RATE_RPS` | `0` (disabled) | Per-client-IP HTTP rate limit in requests per second. Burst defaults to 2x rps. Recommended production: `100`. |
@@ -96,15 +107,25 @@ override any header per-route.
 
 ### Login brute-force protection
 
-The `/v3/auth/user/login` endpoint is wrapped with a per-(client-IP,
-username) lockout policy. After `maxFailures` consecutive failed logins
-within `failWindow`, the pair is locked for `lockoutDuration`; a successful
+The `/v3/auth/user/login` and `/v1/auth/users/login` endpoints share a
+per-(client-IP, username) lockout policy. After `maxFailures` consecutive
+failed logins within `failWindow`, the pair is locked for `lockoutDuration`; a successful
 login resets the counter. Recommended production: 5 failures, 5m window,
 15m lockout.
 
-Configure via the `WithLoginThrottle(maxFailures, failWindow, lockoutDuration)`
-option when embedding, or run `gonacos serve` with the appropriate flags.
-Disabled by default — set `maxFailures > 0` to enable.
+When embedding, use `WithLoginThrottle(maxFailures, failWindow, lockoutDuration)`.
+For the CLI, set the environment variables before starting the process:
+
+```bash
+export GONACOS_LOGIN_MAX_FAILURES=5
+export GONACOS_LOGIN_FAIL_WINDOW=5m
+export GONACOS_LOGIN_LOCKOUT_DURATION=15m
+gonacos serve :8848 --admin-password-file /etc/gonacos/admin-password --auth-secret-file /etc/gonacos/auth-secret
+```
+
+There are no login-throttle CLI flags. Throttling is disabled unless
+`GONACOS_LOGIN_MAX_FAILURES` is positive; the default window and lockout
+are 5m and 15m once enabled.
 
 A locked pair receives `429 Too Many Requests` with a `Retry-After` header
 without calling the login handler, so an attacker cannot probe passwords
@@ -165,24 +186,35 @@ development, CI, and small production workloads that can tolerate a restart
 on failure.
 
 ```
-gonacos serve :8848
+gonacos serve :8848 --admin-password-file /etc/gonacos/admin-password --auth-secret-file /etc/gonacos/auth-secret
 ```
 
 ### Multi-node (Redis sync)
 
-For workloads that need horizontal scaling or cross-node data propagation,
-run multiple gonacos processes sharing a single Redis. Each node publishes
-config and naming writes to Redis pub/sub and applies remote events via
-idempotent `ApplyRemote*` methods.
+For application configuration with shared account and permission management,
+use a single instance. Redis sync propagates Config and Naming events only:
+nodes publish those writes through Redis pub/sub and apply remote events via
+idempotent `ApplyRemote*` methods. Users, password changes, roles, and
+permissions are not propagated to other running nodes.
+
+Multiple processes can share one Redis for Config/Naming event propagation:
 
 ```
-GONACOS_REDIS_ADDR=redis.internal:6379 gonacos serve :8848
+GONACOS_REDIS_ADDR=redis.internal:6379 gonacos serve :8848 --admin-password-file /etc/gonacos/admin-password --auth-secret-file /etc/gonacos/auth-secret
 ```
 
-Run one process per host behind a load balancer. All nodes serve both read
-and write traffic — there is no leader/follower distinction. Writes are
-applied locally first, then asynchronously fanned out via pub/sub, so
-other nodes see them within pub/sub delivery latency.
+All nodes accept configuration and naming reads and writes. Those writes
+are applied locally and then published asynchronously to peers. Revoking a
+user or permission on one node does not revoke access or stop notifications
+on the other nodes.
+
+Initialize nodes from the same identity snapshot and reuse the same signing
+secret. Independently creating the same username and password can produce
+different bcrypt hashes, so matching passwords alone do not make tokens
+portable between nodes. Each node also saves its local state to the shared
+`gonacos:snapshot` key; a running node with old identity data can overwrite a
+newer identity snapshot. For identity changes, stop all related nodes,
+update the common identity snapshot, and restart every node from that state.
 
 Member discovery is automatic: each node registers itself in Redis with a
 10s TTL refreshed by a 3s heartbeat. `GET /v3/admin/core/cluster/node/list`
@@ -196,9 +228,18 @@ strong consistency, run a single gonacos process per shard.
 
 ### Persistence
 
-State is persisted to Redis on a 30s ticker and on graceful shutdown. The
-snapshot envelope (the same JSON shape used by the HTTP backup endpoint) is
-stored under the `gonacos:snapshot` Redis key.
+State is persisted to Redis on a 30s ticker and on graceful shutdown under
+the `gonacos:snapshot` key. Without snapshot encryption, the stored value is
+the JSON envelope returned by the HTTP backup endpoint. With a snapshot
+encryption key configured, the value is a versioned AES-256-GCM envelope
+containing a random nonce and ciphertext. Standalone disk dumps use the same
+stored bytes as Redis.
+
+HTTP backup exports remain unencrypted JSON, including configuration values
+and password hashes. Enabling snapshot encryption does not rewrite existing
+plaintext backups or encrypt Redis pub/sub events. Keep exports and their
+storage private; see [Application configuration](application-config.md) for
+key configuration and migration.
 
 - **Standalone mode** (no `GONACOS_REDIS_ADDR`): an embedded miniredis runs
   in-process. The envelope is also mirrored to
@@ -206,10 +247,10 @@ stored under the `gonacos:snapshot` Redis key.
   Killing the process ungracefully may lose up to 30s of writes (the periodic
   tick window). Send `SIGINT` or `SIGTERM` for a clean shutdown that flushes
   the final snapshot.
-- **Redis sync mode** (`GONACOS_REDIS_ADDR` set): the envelope is stored in
+- **Redis sync mode** (`GONACOS_REDIS_ADDR` set): the snapshot is stored in
   the shared external Redis. Durability depends on the Redis instance's own
-  persistence configuration (RDB/AOF). All nodes see the same restored state
-  on restart.
+  persistence configuration (RDB/AOF). Each node loads the currently stored
+  snapshot on startup; pub/sub does not refresh its identity state.
 
 **Atomic writes**: the disk dump is written via a temp-file-then-rename
 pattern, so a crash mid-write cannot leave a half-written dump file that
@@ -223,8 +264,9 @@ This protects against a corrupted latest snapshot — the operator can
 manually promote `snapshot.1.json` to `snapshot.json` and restart. Recommended
 production value: 5.
 
-The HTTP backup endpoint (`POST /v3/admin/ops/backup`) provides a Redis-agnostic
-on-demand JSON snapshot for disaster recovery or migration.
+The administrator-only HTTP backup endpoint (`GET /v3/admin/ops/backup`)
+provides an on-demand, unencrypted JSON snapshot for disaster recovery or
+migration.
 
 ### Health checks
 
@@ -255,8 +297,31 @@ snapshot/restore; the coordinator stitches them together.
 
 ### Backup
 
-```
-curl -f http://localhost:8848/v3/admin/ops/backup -o gonacos-$(date +%Y%m%d).json
+Backup and restore require a current administrator login token. The Bash
+examples below use `curl`, `jq`, the initialized `nacos` administrator, and
+its single-line password file. Define this helper once in the current shell;
+it obtains a new token on each call. Use a protected HTTPS URL for remote
+access.
+
+```bash
+set -euo pipefail
+umask 077
+GONACOS_SERVER=http://127.0.0.1:8848
+
+gonacos_admin_token() {
+  tr -d '\r\n' < /etc/gonacos/admin-password |
+    curl -fsS \
+      --data-urlencode 'username=nacos' \
+      --data-urlencode 'password@-' \
+      "$GONACOS_SERVER/v3/auth/user/login" |
+    jq -er '.data.accessToken | select(type == "string" and length > 0)'
+}
+
+gonacos_token="$(gonacos_admin_token)"
+curl -fsS -H "Authorization: Bearer $gonacos_token" \
+  "$GONACOS_SERVER/v3/admin/ops/backup" \
+  -o "gonacos-$(date +%Y%m%d).json"
+unset gonacos_token
 ```
 
 The response is a JSON document with this top-level shape:
@@ -278,10 +343,15 @@ The response is a JSON document with this top-level shape:
 
 ### Restore
 
-```
-curl -X POST -H "Content-Type: application/json" \
+Use the login helper above to authenticate against the current instance:
+
+```bash
+gonacos_token="$(gonacos_admin_token)"
+curl -fsS -X POST -H "Authorization: Bearer $gonacos_token" \
+  -H "Content-Type: application/json" \
   --data-binary @gonacos-20260625.json \
-  http://localhost:8848/v3/admin/ops/restore
+  "$GONACOS_SERVER/v3/admin/ops/restore"
+unset gonacos_token
 ```
 
 Restore replaces the current in-memory state wholesale. Any state present
@@ -289,20 +359,31 @@ before the restore that is not in the backup envelope is discarded.
 
 ### Scheduled backup
 
-A daily cron is the simplest pattern:
+Place the login and backup commands in an operator-managed script such as
+`/usr/local/sbin/gonacos-backup`. The script should set its own server URL,
+read the administrator password file, obtain a fresh token for every run,
+and stop if login or backup fails. Save to a temporary file with private
+permissions, rename it after a successful download, and apply retention only
+to completed backup files. Keep the token in memory for that run.
 
-```
-0 2 * * * curl -fsS http://localhost:8848/v3/admin/ops/backup -o /var/backups/gonacos/$(date +\%Y\%m\%d).json && find /var/backups/gonacos -mtime +30 -delete
+Once that script is installed, schedule it with cron:
+
+```cron
+0 2 * * * /usr/local/sbin/gonacos-backup
 ```
 
 ### Restore semantics
 
-- **Auth tokens**: tokens issued by the current process remain valid after
-  restore when the password hash matches. The HMAC signing secret is
-  process-local, so a cross-process restore (e.g. loading a backup taken on
-  node A onto node B) invalidates outstanding tokens via signature
-  mismatch, not revocation. Users from the backup replace the current user
-  list wholesale.
+- **Auth tokens and identity state**: with a stable signing secret, an
+  unexpired token can remain valid after restart or restore when its
+  credential fingerprint matches the restored password hash and the user
+  remains enabled. Authorization uses the current user, role bindings, and
+  permissions. Changing the signing secret invalidates existing signatures;
+  old-format tokens without a credential fingerprint require a new login.
+  Restore replaces the current users, passwords, roles, and permissions
+  with the backup's identity state. Restoring an older identity backup can
+  restore previously removed access and make unexpired tokens matching those
+  old credentials valid again when the signing secret is unchanged.
 - **Naming ephemeral instances**: the last heartbeat timestamp is preserved.
   The lease tracker re-evaluates expiry against the current clock, so
   instances that have been silent for longer than the TTL are marked
@@ -319,9 +400,12 @@ A daily cron is the simplest pattern:
 
 `GET /metrics` returns Prometheus text exposition format on the standard
 scrape path (no `/nacos` prefix), so the default `prometheus.yml`
-`metrics_path: /metrics` works without configuration. An admin-only mirror
-is also available at `GET /v3/admin/ops/metrics` (gated by the auth
-middleware's anonymous-permissive policy).
+`metrics_path: /metrics` works without configuration. When
+`GONACOS_METRICS_TOKEN` or `WithMetricsToken` is set, scrapers must send that
+value as a Bearer token; otherwise `/metrics` is public. The mirror at
+`GET /v3/admin/ops/metrics` always requires a valid administrator login token,
+including when the CLI uses `--allow-anonymous`. It uses ordinary administrator
+authentication independently of the `/metrics` scrape token.
 
 The following metrics are always present:
 
@@ -397,25 +481,33 @@ go tool pprof http://localhost:8848/v3/admin/ops/pprof/profile?seconds=60
 
 ### In-place upgrade with backup
 
-1. Back up the current state:
-   ```
-   curl -f http://localhost:8848/v3/admin/ops/backup -o pre-upgrade.json
+1. Back up the current state using the login helper from the Backup section:
+   ```bash
+   gonacos_token="$(gonacos_admin_token)"
+   curl -fsS -H "Authorization: Bearer $gonacos_token" \
+     "$GONACOS_SERVER/v3/admin/ops/backup" -o pre-upgrade.json
+   unset gonacos_token
    ```
 2. Stop the old process.
 3. Replace the binary.
 4. Start the new process.
-5. Restore state:
-   ```
-   curl -X POST -H "Content-Type: application/json" \
+5. If a manual restore is needed, obtain a fresh token from the restarted
+   instance before restoring:
+   ```bash
+   gonacos_token="$(gonacos_admin_token)"
+   curl -fsS -X POST -H "Authorization: Bearer $gonacos_token" \
+     -H "Content-Type: application/json" \
      --data-binary @pre-upgrade.json \
-     http://localhost:8848/v3/admin/ops/restore
+     "$GONACOS_SERVER/v3/admin/ops/restore"
+   unset gonacos_token
    ```
 
 ### Rolling upgrade (Redis sync mode)
 
-In Redis sync mode, rolling upgrades are supported because each node's
-in-memory state is continuously refreshed by pub/sub events from peers.
-To upgrade:
+In Redis sync mode, Config/Naming changes continue to propagate while
+individual nodes are upgraded. Identity state is not refreshed by pub/sub;
+keep it unchanged during a rolling upgrade and follow the coordinated
+procedure above when changing users or permissions. To upgrade:
 
 1. Drain traffic from one node (e.g. mark it unhealthy in the load
    balancer).

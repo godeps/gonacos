@@ -18,181 +18,215 @@ import (
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
+	"github.com/alicebob/miniredis/v2"
 )
 
 const (
-	redisAddr   = "127.0.0.1:6379"
-	adminPass   = "nacos"
+	adminPass   = "ClusterTest-Password-20261213!"
+	authSecret  = "gonacos-cluster-test-signing-secret-20261213-only"
 	bootTimeout = 30 * time.Second
 )
 
 type node struct {
-	apiAddr  string
-	grpcAddr string
-	port     int
-	token    string
+	apiAddr string
+	token   string
 }
 
-var nodes [3]*node
+type nodeProcess struct {
+	cmd     *exec.Cmd
+	cancel  context.CancelFunc
+	done    chan struct{}
+	waitErr error
+	log     *os.File
+	logPath string
+}
+
+var (
+	nodes          [3]*node
+	testHTTPClient = &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{},
+	}
+)
 
 func TestMain(m *testing.M) {
+	os.Exit(runClusterTests(m))
+}
+
+func runClusterTests(m *testing.M) int {
 	binary := os.Getenv("GONACOS_BINARY")
 	if binary == "" {
-		binary = "/tmp/gonacos-test"
+		fmt.Fprintln(os.Stderr, "SKIP: cluster integration tests require GONACOS_BINARY")
+		return 0
 	}
-	if _, err := os.Stat(binary); err != nil {
-		fmt.Fprintf(os.Stderr, "gonacos binary not found at %s: %v\n", binary, err)
-		os.Exit(1)
+	resolved, err := exec.LookPath(binary)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid GONACOS_BINARY %q: %v\n", binary, err)
+		return 1
 	}
-
-	if !redisReady() {
-		fmt.Fprintf(os.Stderr, "redis is not reachable at %s\n", redisAddr)
-		os.Exit(1)
-	}
-
-	// Clear any stale gonacos:snapshot key from prior runs so each test
-	// cycle starts from a clean state.
-	if err := flushRedis(); err != nil {
-		fmt.Fprintf(os.Stderr, "flush redis: %v\n", err)
-		os.Exit(1)
+	binary, err = filepath.Abs(resolved)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve GONACOS_BINARY: %v\n", err)
+		return 1
 	}
 
-	// Assign ports starting from 19000 to avoid clashing with SDK tests.
-	basePort := 19000
-	ctxs := make([]context.Context, 3)
-	cancels := make([]context.CancelFunc, 3)
-	cmds := make([]*exec.Cmd, 3)
+	// All state and processes belong to this test run. Never connect to an
+	// existing Redis instance or reuse a deployment's working directory.
+	root, err := os.MkdirTemp("", "gonacos-cluster-test-")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create test directory: %v\n", err)
+		return 1
+	}
+	defer os.RemoveAll(root)
+	redisServer, err := miniredis.Run()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "start test Redis: %v\n", err)
+		return 1
+	}
+	defer redisServer.Close()
+	defer testHTTPClient.CloseIdleConnections()
 
-	for i := 0; i < 3; i++ {
-		port := basePort + i*2
-		apiAddr := fmt.Sprintf("127.0.0.1:%d", port)
-		grpcAddr := fmt.Sprintf("127.0.0.1:%d", port+1000)
+	var processes []*nodeProcess
+	defer func() {
+		for _, p := range processes {
+			p.cancel()
+		}
+		for _, p := range processes {
+			<-p.done
+			_ = p.log.Close()
+		}
+	}()
 
-		// Kill any stale process.
-		if conn, err := net.Dial("tcp", apiAddr); err == nil {
-			conn.Close()
-			fmt.Fprintf(os.Stderr, "port %d already in use\n", port)
-			os.Exit(1)
+	for i := range nodes {
+		dir := filepath.Join(root, fmt.Sprintf("node-%d", i))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			fmt.Fprintf(os.Stderr, "create node directory: %v\n", err)
+			return 1
+		}
+		logPath := filepath.Join(dir, "server.log")
+		logFile, err := os.Create(logPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "create node log: %v\n", err)
+			return 1
 		}
 
+		// Reserve a random loopback port while preparing the command. If an
+		// unrelated process takes it after Close, this node fails to start;
+		// the test never signals or kills that unrelated process.
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = logFile.Close()
+			fmt.Fprintf(os.Stderr, "reserve HTTP port: %v\n", err)
+			return 1
+		}
+		apiAddr := listener.Addr().String()
 		ctx, cancel := context.WithCancel(context.Background())
-		cmd := exec.CommandContext(ctx, binary, "serve", apiAddr)
-		cmd.Dir = filepath.Dir(binary)
-		cmd.Stdout = io.Discard
-		cmd.Stderr = io.Discard
+		cmd := exec.CommandContext(ctx, binary, "serve", apiAddr, "--grpc-addr", "127.0.0.1:0")
+		cmd.Dir = dir
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
 		cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 		cmd.WaitDelay = 5 * time.Second
-		cmd.Env = append(os.Environ(), "GONACOS_REDIS_ADDR="+redisAddr)
-
+		cmd.Env = clusterTestEnv(redisServer.Addr(), filepath.Join(dir, "data"))
+		_ = listener.Close()
 		if err := cmd.Start(); err != nil {
 			cancel()
+			_ = logFile.Close()
 			fmt.Fprintf(os.Stderr, "start node %d: %v\n", i, err)
-			os.Exit(1)
+			return 1
 		}
-
-		ctxs[i] = ctx
-		cancels[i] = cancel
-		cmds[i] = cmd
-
-		if !waitForServer(apiAddr, bootTimeout) {
-			cancel()
-			fmt.Fprintf(os.Stderr, "node %d did not become ready\n", i)
-			os.Exit(1)
+		p := &nodeProcess{
+			cmd: cmd, cancel: cancel, done: make(chan struct{}),
+			log: logFile, logPath: logPath,
 		}
-
-		nodes[i] = &node{apiAddr: apiAddr, grpcAddr: grpcAddr, port: port}
+		processes = append(processes, p)
+		go func() {
+			p.waitErr = p.cmd.Wait()
+			close(p.done)
+		}()
+		if err := waitForServer(apiAddr, p, bootTimeout); err != nil {
+			fmt.Fprintf(os.Stderr, "node %d failed: %v\n%s\n", i, err, nodeLogTail(p.logPath))
+			return 1
+		}
+		nodes[i] = &node{apiAddr: apiAddr}
 	}
 
-	// Bootstrap admin on all nodes.
-	for i, n := range nodes {
-		if !bootstrapAdmin(n.apiAddr) {
-			fmt.Fprintf(os.Stderr, "bootstrap admin on node %d failed\n", i)
-			for _, c := range cancels {
-				c()
-			}
-			os.Exit(1)
-		}
-	}
-
-	// Login on all nodes to get tokens.
+	// Strict CLI startup creates the administrator before serving requests.
 	for i, n := range nodes {
 		token, ok := login(n.apiAddr)
 		if !ok {
-			fmt.Fprintf(os.Stderr, "login on node %d failed\n", i)
-			for _, c := range cancels {
-				c()
-			}
-			os.Exit(1)
+			fmt.Fprintf(os.Stderr, "login on node %d failed\n%s\n", i, nodeLogTail(processes[i].logPath))
+			return 1
 		}
 		n.token = token
 	}
-
-	// Give the heartbeat a moment to register all members.
 	time.Sleep(2 * time.Second)
+	return m.Run()
+}
 
-	code := m.Run()
-
-	for _, c := range cancels {
-		c()
+// Drop inherited deployment settings, including Redis addresses, encryption
+// keys, TLS files and audit paths. Only these test-owned values reach children.
+func clusterTestEnv(redisAddr, dataDir string) []string {
+	env := make([]string, 0, len(os.Environ())+5)
+	for _, item := range os.Environ() {
+		if !strings.HasPrefix(item, "GONACOS_") {
+			env = append(env, item)
+		}
 	}
-	for _, cmd := range cmds {
-		_, _ = cmd.Process.Wait()
-	}
-	os.Exit(code)
+	return append(env,
+		"GONACOS_REDIS_ADDR="+redisAddr,
+		"GONACOS_ADMIN_PASSWORD="+adminPass,
+		"GONACOS_AUTH_SECRET="+authSecret,
+		"GONACOS_AUTH_REQUIRED=1",
+		"GONACOS_DATA_DIR="+dataDir,
+	)
 }
 
-func redisReady() bool {
-	c, err := net.DialTimeout("tcp", redisAddr, 2*time.Second)
-	if err != nil {
-		return false
-	}
-	c.Close()
-	return true
-}
-
-// flushRedis clears the gonacos snapshot key so cluster tests start from a
-// known-empty state. Without this, a snapshot written by a prior test run
-// would be loaded on startup and pollute the test assertions.
-func flushRedis() error {
-	c := redisClient()
-	defer c.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return c.Del(ctx, "gonacos:snapshot").Err()
-}
-
-// redisClient builds a short-lived client for setup/teardown operations.
-func redisClient() *redis.Client {
-	return redis.NewClient(&redis.Options{Addr: redisAddr})
-}
-
-func waitForServer(addr string, timeout time.Duration) bool {
+func waitForServer(addr string, p *nodeProcess, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return true
+		select {
+		case <-p.done:
+			return fmt.Errorf("server exited before readiness: %v", p.waitErr)
+		default:
 		}
-		time.Sleep(100 * time.Millisecond)
+		resp, err := testHTTPClient.Get(apiURL(addr, "/v3/console/health/readiness"))
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				select {
+				case <-p.done:
+					return fmt.Errorf("server exited during readiness: %v", p.waitErr)
+				default:
+					return nil
+				}
+			}
+		}
+		select {
+		case <-p.done:
+			return fmt.Errorf("server exited before readiness: %v", p.waitErr)
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	return false
+	return fmt.Errorf("readiness timed out after %s", timeout)
 }
 
-func bootstrapAdmin(addr string) bool {
-	url := fmt.Sprintf("http://%s/v3/auth/user/admin", addr)
-	resp, err := http.Post(url, "application/x-www-form-urlencoded", strings.NewReader("password="+adminPass))
+func nodeLogTail(path string) string {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return false
+		return "server log unavailable"
 	}
-	defer resp.Body.Close()
-	return resp.StatusCode == 200
+	const maxBytes = 8192
+	if len(data) > maxBytes {
+		data = data[len(data)-maxBytes:]
+	}
+	return string(data)
 }
 
 func login(addr string) (string, bool) {
 	url := fmt.Sprintf("http://%s/v3/auth/user/login", addr)
-	resp, err := http.Post(url, "application/x-www-form-urlencoded", strings.NewReader("username=nacos&password="+adminPass))
+	resp, err := testHTTPClient.Post(url, "application/x-www-form-urlencoded", strings.NewReader("username=nacos&password="+adminPass))
 	if err != nil {
 		return "", false
 	}
@@ -220,7 +254,7 @@ func publishConfig(n *node, dataID, content string) error {
 	req, _ := http.NewRequest("POST", apiURL(n.apiAddr, "/v3/admin/cs/config"), form)
 	req.Header.Set("Authorization", "Bearer "+n.token)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -235,7 +269,7 @@ func getConfig(n *node, dataID string) (string, error) {
 	url := apiURL(n.apiAddr, fmt.Sprintf("/v3/admin/cs/config?dataId=%s&groupName=DEFAULT_GROUP&namespaceId=public", dataID))
 	req, _ := http.NewRequest("GET", url, nil)
 	req.Header.Set("Authorization", "Bearer "+n.token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testHTTPClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -259,7 +293,7 @@ func registerInstance(n *node, serviceName, ip string, port int) error {
 	req, _ := http.NewRequest("POST", apiURL(n.apiAddr, "/v3/admin/ns/instance"), form)
 	req.Header.Set("Authorization", "Bearer "+n.token)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -274,7 +308,7 @@ func listInstances(n *node, serviceName string) ([]map[string]any, error) {
 	url := apiURL(n.apiAddr, fmt.Sprintf("/v3/admin/ns/instance/list?serviceName=%s&groupName=DEFAULT_GROUP&namespaceId=public", serviceName))
 	req, _ := http.NewRequest("GET", url, nil)
 	req.Header.Set("Authorization", "Bearer "+n.token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +331,7 @@ func deleteConfig(n *node, dataID string) error {
 	url := apiURL(n.apiAddr, fmt.Sprintf("/v3/admin/cs/config?dataId=%s&groupName=DEFAULT_GROUP&namespaceId=public", dataID))
 	req, _ := http.NewRequest("DELETE", url, nil)
 	req.Header.Set("Authorization", "Bearer "+n.token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -421,7 +455,7 @@ func TestClusterMemberDiscovery(t *testing.T) {
 		url := apiURL(n.apiAddr, "/v3/admin/core/cluster/node/list")
 		req, _ := http.NewRequest("GET", url, nil)
 		req.Header.Set("Authorization", "Bearer "+n.token)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := testHTTPClient.Do(req)
 		if err != nil {
 			t.Fatalf("node %d: list members: %v", i, err)
 		}
@@ -441,7 +475,7 @@ func publishBetaConfig(n *node, dataID, content, betaIPs string) error {
 	req.Header.Set("Authorization", "Bearer "+n.token)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("betaIps", betaIPs)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -456,7 +490,7 @@ func getBetaConfig(n *node, dataID string) (string, error) {
 	url := apiURL(n.apiAddr, fmt.Sprintf("/v3/admin/cs/config/beta?dataId=%s&groupName=DEFAULT_GROUP&namespaceId=public", dataID))
 	req, _ := http.NewRequest("GET", url, nil)
 	req.Header.Set("Authorization", "Bearer "+n.token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testHTTPClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -483,7 +517,7 @@ func deleteBetaConfig(n *node, dataID string) error {
 	url := apiURL(n.apiAddr, fmt.Sprintf("/v3/admin/cs/config/beta?dataId=%s&groupName=DEFAULT_GROUP&namespaceId=public", dataID))
 	req, _ := http.NewRequest("DELETE", url, nil)
 	req.Header.Set("Authorization", "Bearer "+n.token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}

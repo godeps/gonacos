@@ -2,6 +2,8 @@ package server
 
 import (
 	"crypto/tls"
+	"encoding/base64"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,20 +13,24 @@ import (
 
 	"github.com/godeps/gonacos/pkg/app"
 	grpcsrv "github.com/godeps/gonacos/pkg/protocol/grpc"
+	"github.com/godeps/gonacos/pkg/store"
 )
 
 type options struct {
-	Addr             string
-	GRPCAddr         string
-	RedisAddr        string
-	DataDir          string
-	SnapshotInterval time.Duration
-	Root             string
-	AuthSecret       string
-	NativeConfigAuth NativeConfigAuthorizer
-	SnapshotHMACKey  string
-	TLSCertFile      string
-	TLSKeyFile       string
+	Addr                  string
+	GRPCAddr              string
+	RedisAddr             string
+	DataDir               string
+	SnapshotInterval      time.Duration
+	Root                  string
+	AuthSecret            string
+	AuthRequired          *bool
+	AdminPassword         string
+	NativeConfigAuth      NativeConfigAuthorizer
+	SnapshotEncryptionKey []byte
+	SnapshotHMACKey       string
+	TLSCertFile           string
+	TLSKeyFile            string
 	// TLSMinVersion sets the minimum TLS version accepted by the HTTP
 	// and gRPC listeners when TLS is enabled. Accepted values: "1.2"
 	// (the default, matching Go's crypto/tls recommendation) and "1.3"
@@ -375,12 +381,41 @@ func WithAuthSecret(secret string) Option {
 	return func(o *options) { o.AuthSecret = secret }
 }
 
+// WithAuthRequired requires authentication for all HTTP and gRPC business
+// requests. Individual configuration requests use resource permissions;
+// list, batch, naming, AI, and management requests require an administrator.
+// Unset preserves the embedded API's legacy anonymous mode, unless
+// GONACOS_AUTH_REQUIRED is set. Explicit false overrides the environment.
+// NativeConfigAuth retains its separate credential policy.
+func WithAuthRequired(required bool) Option {
+	return func(o *options) { o.AuthRequired = &required }
+}
+
+// WithAdminPassword sets the initial administrator password. It is only
+// used when no administrator was restored from a snapshot. Auth-required
+// mode requires a nonempty initial password; legacy mode retains the
+// historical default. Falls back to GONACOS_ADMIN_PASSWORD.
+func WithAdminPassword(password string) Option {
+	return func(o *options) { o.AdminPassword = password }
+}
+
 // WithNativeConfigAuth restricts the HTTP listener to the Nacos SDK login
 // endpoint and restricts gRPC to authenticated config reads and subscriptions.
 // The callback must validate the presented secret on every call. Empty scope
 // fields mean a login or connection check; callers must still check audience.
 func WithNativeConfigAuth(authorize NativeConfigAuthorizer) Option {
 	return func(o *options) { o.NativeConfigAuth = authorize }
+}
+
+// WithSnapshotEncryptionKey encrypts snapshots stored in Redis and on disk.
+// The raw key must contain exactly 32 bytes. When unset, the environment
+// variable GONACOS_SNAPSHOT_ENCRYPTION_KEY accepts a standard base64-encoded
+// 32-byte key. Existing encrypted snapshots require the same key at startup.
+func WithSnapshotEncryptionKey(key []byte) Option {
+	return func(o *options) {
+		o.SnapshotEncryptionKey = make([]byte, len(key))
+		copy(o.SnapshotEncryptionKey, key)
+	}
 }
 
 // WithSnapshotHMACKey sets the HMAC-SHA256 key used to authenticate the
@@ -905,6 +940,44 @@ func (o *options) resolveRoot() string {
 		return o.Root
 	}
 	return "."
+}
+
+func (o *options) resolveSnapshotEncryptionKey() ([]byte, error) {
+	if o.SnapshotEncryptionKey != nil {
+		if len(o.SnapshotEncryptionKey) != 32 {
+			return nil, store.ErrInvalidSnapshotEncryptionKey
+		}
+		return append([]byte(nil), o.SnapshotEncryptionKey...), nil
+	}
+	encoded := strings.TrimSpace(os.Getenv("GONACOS_SNAPSHOT_ENCRYPTION_KEY"))
+	if encoded == "" {
+		return nil, nil
+	}
+	key, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(key) != 32 {
+		return nil, fmt.Errorf("GONACOS_SNAPSHOT_ENCRYPTION_KEY must be a base64-encoded 32-byte key")
+	}
+	return key, nil
+}
+
+func (o *options) resolveAuthRequired() bool {
+	if o.AuthRequired != nil {
+		return *o.AuthRequired
+	}
+	value := strings.TrimSpace(os.Getenv("GONACOS_AUTH_REQUIRED"))
+	if value == "" {
+		return false
+	}
+	required, err := strconv.ParseBool(value)
+	// A typo must not silently enable anonymous access.
+	return err != nil || required
+}
+
+func (o *options) resolveAdminPassword() string {
+	if o.AdminPassword != "" {
+		return o.AdminPassword
+	}
+	return os.Getenv("GONACOS_ADMIN_PASSWORD")
 }
 
 func (o *options) resolveAuthSecret() string {

@@ -19,12 +19,12 @@ import (
 // coordinator is shared with the long-running service instances so a backup
 // captures live state.
 type opsHandler struct {
-	coordinator    *store.Coordinator
-	registry       *observability.Registry
-	refresh        func()
-	audit          AuditLogger
-	setLogLevel    func(level string) bool
-	getLogLevel    func() (level string, supported bool)
+	coordinator *store.Coordinator
+	registry    *observability.Registry
+	refresh     func()
+	audit       AuditLogger
+	setLogLevel func(level string) bool
+	getLogLevel func() (level string, supported bool)
 }
 
 func registerOpsRoutes(

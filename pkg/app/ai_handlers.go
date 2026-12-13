@@ -1719,9 +1719,9 @@ func buildMcpServer(r *http.Request) (ai.McpServer, error) {
 	endpoint := formValue(r, "endpoint")
 	if specJSON := formValue(r, "serverSpecification"); specJSON != "" {
 		var spec struct {
-			Name        string            `json:"name"`
-			Protocol    string            `json:"protocol"`
-			Description string            `json:"description"`
+			Name        string `json:"name"`
+			Protocol    string `json:"protocol"`
+			Description string `json:"description"`
 			Version     struct {
 				Version string `json:"version"`
 			} `json:"versionDetail"`

@@ -374,4 +374,3 @@ func TestSetLevelerInterface(t *testing.T) {
 	var _ SetLeveler = (*jsonLogger)(nil)
 	var _ Leveler = (*jsonLogger)(nil)
 }
-

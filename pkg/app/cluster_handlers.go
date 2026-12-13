@@ -54,7 +54,12 @@ func (h clusterHandler) clusterNodeList(w http.ResponseWriter, r *http.Request) 
 	if !parseForm(w, r) {
 		return
 	}
-	protocol.WriteResult(w, http.StatusOK, h.service.ListMembers())
+	members, err := h.service.ListMembersContext(r.Context())
+	if err != nil {
+		writeClusterError(w, err)
+		return
+	}
+	protocol.WriteResult(w, http.StatusOK, members)
 }
 
 func (h clusterHandler) clusterNodeListUpdate(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +71,7 @@ func (h clusterHandler) clusterNodeListUpdate(w http.ResponseWriter, r *http.Req
 		writeClusterError(w, err)
 		return
 	}
-	result, err := h.service.UpdateNodes(members)
+	result, err := h.service.UpdateNodesContext(r.Context(), members)
 	if err != nil {
 		writeClusterError(w, err)
 		return
@@ -79,14 +84,19 @@ func (h clusterHandler) clusterNodeSelf(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h clusterHandler) clusterLookup(w http.ResponseWriter, r *http.Request) {
-	protocol.WriteResult(w, http.StatusOK, h.service.ListMembers())
+	members, err := h.service.ListMembersContext(r.Context())
+	if err != nil {
+		writeClusterError(w, err)
+		return
+	}
+	protocol.WriteResult(w, http.StatusOK, members)
 }
 
 func (h clusterHandler) clusterLookupUpdate(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	result, err := h.service.UpdateLookup(formValue(r, "type"))
+	result, err := h.service.UpdateLookupContext(r.Context(), formValue(r, "type"))
 	if err != nil {
 		writeClusterError(w, err)
 		return
@@ -138,11 +148,16 @@ func (h clusterHandler) clusterRestore(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h clusterHandler) clusterStatus(w http.ResponseWriter, r *http.Request) {
+	members, err := h.service.ListMembersContext(r.Context())
+	if err != nil {
+		writeClusterError(w, err)
+		return
+	}
 	self := h.service.Self()
 	status := map[string]any{
 		"mode":              string(h.service.Mode()),
 		"self":              self,
-		"memberCount":       len(h.service.ListMembers()),
+		"memberCount":       len(members),
 		"snapshotAvailable": true,
 		"snapshotKey":       h.service.SnapshotKey(),
 		"logLevel":          h.service.LogLevel(),
@@ -281,7 +296,12 @@ func (h clusterHandler) opsRaft(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h clusterHandler) loaderCluster(w http.ResponseWriter, r *http.Request) {
-	protocol.WriteResult(w, http.StatusOK, h.service.LoaderMetrics())
+	metrics, err := h.service.LoaderMetricsContext(r.Context())
+	if err != nil {
+		writeClusterError(w, err)
+		return
+	}
+	protocol.WriteResult(w, http.StatusOK, metrics)
 }
 
 func (h clusterHandler) loaderCurrent(w http.ResponseWriter, r *http.Request) {
@@ -316,6 +336,9 @@ func parseMembers(s string) ([]cluster.Member, error) {
 }
 
 func writeClusterError(w http.ResponseWriter, err error) {
+	if writeStateFailure(w, err) {
+		return
+	}
 	status := http.StatusBadRequest
 	code := protocol.CodeParameterValidateError
 	switch {

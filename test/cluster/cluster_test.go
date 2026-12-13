@@ -6,10 +6,12 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	gonacos "github.com/godeps/gonacos/pkg/client"
 )
 
 const (
@@ -42,6 +45,7 @@ type nodeProcess struct {
 }
 
 var (
+	testBinary     string
 	nodes          [3]*node
 	testHTTPClient = &http.Client{
 		Timeout:   5 * time.Second,
@@ -69,6 +73,8 @@ func runClusterTests(m *testing.M) int {
 		fmt.Fprintf(os.Stderr, "resolve GONACOS_BINARY: %v\n", err)
 		return 1
 	}
+
+	testBinary = binary
 
 	// All state and processes belong to this test run. Never connect to an
 	// existing Redis instance or reuse a deployment's working directory.
@@ -160,8 +166,23 @@ func runClusterTests(m *testing.M) int {
 		}
 		n.token = token
 	}
-	time.Sleep(2 * time.Second)
-	return m.Run()
+	// Naming still uses Pub/Sub. Wait for actual subscriptions, rather than
+	// assuming a fixed sleep means every node is ready to receive an event.
+	subscribeDeadline := time.Now().Add(5 * time.Second)
+	for redisServer.PubSubNumSub("gonacos:sync")["gonacos:sync"] != len(nodes) {
+		if time.Now().After(subscribeDeadline) {
+			fmt.Fprintln(os.Stderr, "cluster nodes did not all subscribe to Redis events")
+			return 1
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	result := m.Run()
+	if result != 0 {
+		for i, p := range processes {
+			fmt.Fprintf(os.Stderr, "node %d log tail:\n%s\n", i, nodeLogTail(p.logPath))
+		}
+	}
+	return result
 }
 
 // Drop inherited deployment settings, including Redis addresses, encryption
@@ -225,24 +246,8 @@ func nodeLogTail(path string) string {
 }
 
 func login(addr string) (string, bool) {
-	url := fmt.Sprintf("http://%s/v3/auth/user/login", addr)
-	resp, err := testHTTPClient.Post(url, "application/x-www-form-urlencoded", strings.NewReader("username=nacos&password="+adminPass))
-	if err != nil {
-		return "", false
-	}
-	defer resp.Body.Close()
-	var body struct {
-		Data struct {
-			AccessToken string `json:"accessToken"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return "", false
-	}
-	if body.Data.AccessToken == "" {
-		return "", false
-	}
-	return body.Data.AccessToken, true
+	token, err := loginAs(addr, "nacos", adminPass)
+	return token, err == nil
 }
 
 func apiURL(addr, path string) string {
@@ -250,42 +255,22 @@ func apiURL(addr, path string) string {
 }
 
 func publishConfig(n *node, dataID, content string) error {
-	form := strings.NewReader(fmt.Sprintf("dataId=%s&groupName=DEFAULT_GROUP&namespaceId=public&content=%s&type=json", dataID, content))
-	req, _ := http.NewRequest("POST", apiURL(n.apiAddr, "/v3/admin/cs/config"), form)
-	req.Header.Set("Authorization", "Bearer "+n.token)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := testHTTPClient.Do(req)
+	c, err := nodeClient(n)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("publish config: status %d", resp.StatusCode)
-	}
-	return nil
+	return c.Publish(context.Background(), gonacos.Config{
+		Key: configKey(dataID), Content: content, Type: "json",
+	})
 }
 
 func getConfig(n *node, dataID string) (string, error) {
-	url := apiURL(n.apiAddr, fmt.Sprintf("/v3/admin/cs/config?dataId=%s&groupName=DEFAULT_GROUP&namespaceId=public", dataID))
-	req, _ := http.NewRequest("GET", url, nil)
-	req.Header.Set("Authorization", "Bearer "+n.token)
-	resp, err := testHTTPClient.Do(req)
+	c, err := nodeClient(n)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("get config: status %d", resp.StatusCode)
-	}
-	var body struct {
-		Data struct {
-			Content string `json:"content"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return "", err
-	}
-	return body.Data.Content, nil
+	item, err := c.Get(context.Background(), configKey(dataID))
+	return item.Content, err
 }
 
 func registerInstance(n *node, serviceName, ip string, port int) error {
@@ -328,15 +313,11 @@ func listInstances(n *node, serviceName string) ([]map[string]any, error) {
 }
 
 func deleteConfig(n *node, dataID string) error {
-	url := apiURL(n.apiAddr, fmt.Sprintf("/v3/admin/cs/config?dataId=%s&groupName=DEFAULT_GROUP&namespaceId=public", dataID))
-	req, _ := http.NewRequest("DELETE", url, nil)
-	req.Header.Set("Authorization", "Bearer "+n.token)
-	resp, err := testHTTPClient.Do(req)
+	c, err := nodeClient(n)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	return nil
+	return c.Delete(context.Background(), configKey(dataID))
 }
 
 func TestConfigPropagatesToAllNodes(t *testing.T) {
@@ -412,163 +393,120 @@ func TestInstancePropagatesToAllNodes(t *testing.T) {
 
 func TestConfigDeletePropagates(t *testing.T) {
 	dataID := "cluster-del-" + strconv.FormatInt(time.Now().UnixNano(), 10)
-	content := `{"toDelete":true}`
-
-	// Publish on node 0.
+	content := "{\"toDelete\":true}"
 	if err := publishConfig(nodes[0], dataID, content); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
-
-	// Wait for propagation.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if got, _ := getConfig(nodes[2], dataID); got == content {
-			break
+	for i, n := range nodes {
+		if got, err := getConfig(n, dataID); err != nil || got != content {
+			t.Fatalf("node %d before delete: got %q error %v", i, got, err)
 		}
-		time.Sleep(200 * time.Millisecond)
 	}
-
-	// Delete on node 2.
 	if err := deleteConfig(nodes[2], dataID); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-
-	// Verify deleted on all nodes.
 	for i, n := range nodes {
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			got, _ := getConfig(n, dataID)
-			if got == "" {
-				break
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		got, _ := getConfig(n, dataID)
-		if got != "" {
-			t.Fatalf("node %d: config still exists after delete: %q", i, got)
+		if got, err := getConfig(n, dataID); !errors.Is(err, gonacos.ErrNotFound) {
+			t.Fatalf("node %d after delete: got %q error %v; want ErrNotFound", i, got, err)
 		}
 	}
 }
 
 func TestClusterMemberDiscovery(t *testing.T) {
+	expected := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		expected[n.apiAddr] = true
+	}
 	for i, n := range nodes {
-		url := apiURL(n.apiAddr, "/v3/admin/core/cluster/node/list")
-		req, _ := http.NewRequest("GET", url, nil)
-		req.Header.Set("Authorization", "Bearer "+n.token)
-		resp, err := testHTTPClient.Do(req)
+		data, err := nodeAPI(n, http.MethodGet, "/v3/admin/core/cluster/node/list", nil)
 		if err != nil {
 			t.Fatalf("node %d: list members: %v", i, err)
 		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		// In Redis mode, members are registered with a TTL. After the
-		// heartbeat runs, all 3 nodes should be visible.
-		if !strings.Contains(string(body), "127.0.0.1") {
-			t.Fatalf("node %d: member list does not contain 127.0.0.1: %s", i, string(body))
+		var members []struct {
+			ID     string
+			IP     string
+			Port   int
+			IsSelf bool
+		}
+		if err := json.Unmarshal(data, &members); err != nil {
+			t.Fatalf("node %d: decode members: %v", i, err)
+		}
+		ids, addresses := map[string]bool{}, map[string]bool{}
+		selfCount := 0
+		for _, member := range members {
+			address := net.JoinHostPort(member.IP, strconv.Itoa(member.Port))
+			if member.ID == "" || ids[member.ID] || addresses[address] || !expected[address] {
+				t.Fatalf("node %d: duplicate or unexpected member: %+v", i, member)
+			}
+			ids[member.ID], addresses[address] = true, true
+			if member.IsSelf {
+				selfCount++
+				if address != n.apiAddr {
+					t.Fatalf("node %d: another process marked self: %+v", i, member)
+				}
+			}
+		}
+		if len(ids) != len(nodes) || len(addresses) != len(expected) || selfCount != 1 {
+			t.Fatalf("node %d: member list = %+v; want three distinct test nodes", i, members)
 		}
 	}
 }
 
 func publishBetaConfig(n *node, dataID, content, betaIPs string) error {
-	form := strings.NewReader(fmt.Sprintf("dataId=%s&groupName=DEFAULT_GROUP&namespaceId=public&content=%s&type=json", dataID, content))
-	req, _ := http.NewRequest("POST", apiURL(n.apiAddr, "/v3/admin/cs/config"), form)
+	values := url.Values{
+		"dataId": {dataID}, "groupName": {"DEFAULT_GROUP"}, "namespaceId": {"public"},
+		"content": {content}, "type": {"json"}, "betaIps": {betaIPs},
+	}
+	// The beta selector is a protocol header, separate from the form.
+	req, err := http.NewRequest(http.MethodPost, apiURL(n.apiAddr, "/v3/admin/cs/config"), strings.NewReader(values.Encode()))
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Authorization", "Bearer "+n.token)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("betaIps", betaIPs)
-	resp, err := testHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("publish beta config: status %d", resp.StatusCode)
-	}
-	return nil
+	_, err = doNodeRequest(req)
+	return err
 }
 
 func getBetaConfig(n *node, dataID string) (string, error) {
-	url := apiURL(n.apiAddr, fmt.Sprintf("/v3/admin/cs/config/beta?dataId=%s&groupName=DEFAULT_GROUP&namespaceId=public", dataID))
-	req, _ := http.NewRequest("GET", url, nil)
-	req.Header.Set("Authorization", "Bearer "+n.token)
-	resp, err := testHTTPClient.Do(req)
+	data, err := nodeAPI(n, http.MethodGet, "/v3/admin/cs/config/beta", url.Values{
+		"dataId": {dataID}, "groupName": {"DEFAULT_GROUP"}, "namespaceId": {"public"},
+	})
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == 404 {
-		return "", nil
-	}
-	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("get beta config: status %d", resp.StatusCode)
-	}
-	var body struct {
-		Data struct {
-			Content  string `json:"content"`
-			GrayName string `json:"grayName"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	var item struct{ Content string }
+	if err := json.Unmarshal(data, &item); err != nil {
 		return "", err
 	}
-	return body.Data.Content, nil
+	return item.Content, nil
 }
 
 func deleteBetaConfig(n *node, dataID string) error {
-	url := apiURL(n.apiAddr, fmt.Sprintf("/v3/admin/cs/config/beta?dataId=%s&groupName=DEFAULT_GROUP&namespaceId=public", dataID))
-	req, _ := http.NewRequest("DELETE", url, nil)
-	req.Header.Set("Authorization", "Bearer "+n.token)
-	resp, err := testHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	return nil
+	_, err := nodeAPI(n, http.MethodDelete, "/v3/admin/cs/config/beta", url.Values{
+		"dataId": {dataID}, "groupName": {"DEFAULT_GROUP"}, "namespaceId": {"public"},
+	})
+	return err
 }
 
 func TestBetaConfigPropagates(t *testing.T) {
 	dataID := "cluster-beta-" + strconv.FormatInt(time.Now().UnixNano(), 10)
-	content := `{"beta":true}`
-	betaIPs := "10.200.0.1"
-
-	// Publish beta on node 0.
-	if err := publishBetaConfig(nodes[0], dataID, content, betaIPs); err != nil {
+	content := "{\"beta\":true}"
+	if err := publishBetaConfig(nodes[0], dataID, content, "10.200.0.1"); err != nil {
 		t.Fatalf("publish beta on node 0: %v", err)
 	}
-
-	// Verify beta on all nodes.
 	for i, n := range nodes {
-		var got string
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			got, _ = getBetaConfig(n, dataID)
-			if got == content {
-				break
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		if got != content {
-			t.Fatalf("node %d: beta content = %q, want %q", i, got, content)
+		if got, err := getBetaConfig(n, dataID); err != nil || got != content {
+			t.Fatalf("node %d: beta content = %q, error = %v", i, got, err)
 		}
 	}
-
-	// Delete beta on node 2.
 	if err := deleteBetaConfig(nodes[2], dataID); err != nil {
 		t.Fatalf("delete beta: %v", err)
 	}
-
-	// Verify beta deleted on all nodes.
 	for i, n := range nodes {
-		deadline := time.Now().Add(5 * time.Second)
-		var got string
-		for time.Now().Before(deadline) {
-			got, _ = getBetaConfig(n, dataID)
-			if got == "" {
-				break
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		if got != "" {
-			t.Fatalf("node %d: beta still exists after delete: %q", i, got)
+		if got, err := getBetaConfig(n, dataID); !errors.Is(err, gonacos.ErrNotFound) {
+			t.Fatalf("node %d: beta after delete = %q, error = %v; want ErrNotFound", i, got, err)
 		}
 	}
 }

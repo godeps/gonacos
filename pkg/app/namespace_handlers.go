@@ -107,7 +107,11 @@ func (h namespaceHandler) list(w http.ResponseWriter, r *http.Request) {
 	// single batch count and merge it in. Namespaces with no configs keep
 	// the zero value the service already set.
 	if h.configs != nil && len(items) > 0 {
-		counts := h.configs.CountAllByNamespace()
+		counts, err := h.configs.CountAllByNamespaceStrictContext(r.Context())
+		if err != nil {
+			writeConfigError(w, err)
+			return
+		}
 		for i := range items {
 			if n, ok := counts[items[i].Namespace]; ok {
 				items[i].ConfigCount = n

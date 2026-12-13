@@ -675,3 +675,32 @@ var errAISnapshotShape = snapshotShapeError("ai snapshot shape mismatch")
 type snapshotShapeError string
 
 func (e snapshotShapeError) Error() string { return string(e) }
+
+// ValidateSnapshot decodes every section without mounting routes or replacing live registries.
+func (s *Service) ValidateSnapshot(data any) error {
+	snap, ok := data.(map[string]any)
+	if !ok {
+		return errAISnapshotShape
+	}
+	for _, field := range []string{"prompts", "skills", "specs"} {
+		if _, err := decodeAIResources(snap[field]); err != nil {
+			return err
+		}
+	}
+	if _, err := decodeAIMcp(snap["mcp"]); err != nil {
+		return err
+	}
+	if _, err := decodeAIA2A(snap["a2a"]); err != nil {
+		return err
+	}
+	if _, err := decodeAIPipelines(snap["pipelines"]); err != nil {
+		return err
+	}
+	if _, err := decodeApitomcpConfigs(snap["apitomcp"]); err != nil {
+		return err
+	}
+	if _, err := decodeUserTemplates(snap["templates"]); err != nil {
+		return err
+	}
+	return nil
+}

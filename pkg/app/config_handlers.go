@@ -98,7 +98,7 @@ func (h configHandler) publish(w http.ResponseWriter, r *http.Request) {
 		EncryptedDataKey: formValue(r, "encryptedDataKey"),
 		BetaIPs:          r.Header.Get("betaIps"),
 	}
-	if err := h.service.Publish(req); err != nil {
+	if err := h.service.PublishContext(r.Context(), req); err != nil {
 		auditLog(h.audit, r, AuditActionConfigPublish, configResourceID(req.NamespaceID, req.GroupName, req.DataID), err.Error(), AuditResultFailure)
 		writeConfigError(w, err)
 		return
@@ -111,7 +111,7 @@ func (h configHandler) updateMetadata(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	err := h.service.UpdateMetadata(
+	err := h.service.UpdateMetadataContext(r.Context(),
 		formValue(r, "namespaceId"),
 		formValue(r, "groupName"),
 		formValue(r, "dataId"),
@@ -129,7 +129,7 @@ func (h configHandler) detail(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	item, err := h.service.Get(formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId"))
+	item, err := h.service.GetContext(r.Context(), formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId"))
 	if err != nil {
 		if h.mode == "console" && errors.Is(err, configsvc.ErrConfigNotFound) {
 			protocol.WriteResult(w, http.StatusOK, nil)
@@ -149,7 +149,7 @@ func (h configHandler) clientQuery(w http.ResponseWriter, r *http.Request) {
 	groupName := formValue(r, "groupName")
 	dataID := formValue(r, "dataId")
 	ip := clientIP(r)
-	item, isBeta, err := h.service.GetForClient(ip, namespaceID, groupName, dataID)
+	item, isBeta, err := h.service.GetForClientContext(r.Context(), ip, namespaceID, groupName, dataID)
 	if err != nil {
 		if errors.Is(err, configsvc.ErrConfigNotFound) {
 			h.service.RemoveListener(ip, namespaceID, groupName, dataID)
@@ -176,7 +176,7 @@ func (h configHandler) delete(w http.ResponseWriter, r *http.Request) {
 	namespaceID := formValue(r, "namespaceId")
 	groupName := formValue(r, "groupName")
 	dataID := formValue(r, "dataId")
-	if err := h.service.Delete(namespaceID, groupName, dataID); err != nil {
+	if err := h.service.DeleteContext(r.Context(), namespaceID, groupName, dataID); err != nil {
 		auditLog(h.audit, r, AuditActionConfigDelete, configResourceID(namespaceID, groupName, dataID), err.Error(), AuditResultFailure)
 		writeConfigError(w, err)
 		return
@@ -199,7 +199,7 @@ func (h configHandler) list(w http.ResponseWriter, r *http.Request) {
 		writeConfigError(w, err)
 		return
 	}
-	page, err := h.service.List(
+	page, err := h.service.ListContext(r.Context(),
 		formValue(r, "namespaceId"),
 		formValue(r, "groupName"),
 		formValue(r, "dataId"),
@@ -219,7 +219,7 @@ func (h configHandler) batchDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ids := splitIDs(formValue(r, "ids"))
-	if err := h.service.DeleteByIDs(ids); err != nil {
+	if err := h.service.DeleteByIDsContext(r.Context(), ids); err != nil {
 		writeConfigError(w, err)
 		return
 	}
@@ -257,7 +257,7 @@ func (h configHandler) clone(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	result, err := h.service.Clone(requests)
+	result, err := h.service.CloneContext(r.Context(), requests)
 	if err != nil {
 		if errors.Is(err, configsvc.ErrNoSelectedConfig) {
 			protocol.WriteEnvelope(w, http.StatusOK, protocol.CodeNoSelectedConfig, err.Error(), result)
@@ -277,7 +277,7 @@ func (h configHandler) exportConfig(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	items, err := h.service.GetByIDs(formValue(r, "namespaceId"), splitIDs(formValue(r, "ids")))
+	items, err := h.service.GetByIDsContext(r.Context(), formValue(r, "namespaceId"), splitIDs(formValue(r, "ids")))
 	if err != nil {
 		writeConfigError(w, err)
 		return
@@ -320,7 +320,7 @@ func (h configHandler) importConfig(w http.ResponseWriter, r *http.Request) {
 		writeImportFailure(w, protocol.CodeMetadataIllegal, configsvc.ErrMetadataIllegal.Error())
 		return
 	}
-	result, err := h.service.Import(entries, formValue(r, "policy"))
+	result, err := h.service.ImportContext(r.Context(), entries, formValue(r, "policy"))
 	if err != nil {
 		if errors.Is(err, configsvc.ErrImportDataEmpty) {
 			writeImportFailure(w, protocol.CodeImportedDataEmpty, configsvc.ErrImportDataEmpty.Error())
@@ -360,7 +360,7 @@ func (h configHandler) ipListener(w http.ResponseWriter, r *http.Request) {
 	}
 	namespaceID := formValue(r, "namespaceId")
 	if strings.TrimSpace(namespaceID) != "" {
-		if _, err := h.service.ConfigsByNamespace(namespaceID); err != nil {
+		if _, err := h.service.ConfigsByNamespaceContext(r.Context(), namespaceID); err != nil {
 			writeConfigError(w, err)
 			return
 		}
@@ -375,7 +375,7 @@ func (h configHandler) betaDetail(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	item, err := h.service.GetBeta(formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId"))
+	item, err := h.service.GetBetaContext(r.Context(), formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId"))
 	if err != nil {
 		if h.mode == "console" && errors.Is(err, configsvc.ErrConfigNotInBeta) {
 			protocol.WriteResult(w, http.StatusOK, nil)
@@ -391,7 +391,7 @@ func (h configHandler) betaDelete(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	if err := h.service.DeleteBeta(formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId")); err != nil {
+	if err := h.service.DeleteBetaContext(r.Context(), formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId")); err != nil {
 		writeConfigError(w, err)
 		return
 	}
@@ -407,11 +407,15 @@ func (h configHandler) grayDetail(w http.ResponseWriter, r *http.Request) {
 	grayName := formValue(r, "grayName")
 	if grayName == "" {
 		// No grayName: list all grays for the config.
-		items := h.service.ListGray(formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId"), "")
+		items, err := h.service.ListGrayStrictContext(r.Context(), formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId"), "")
+		if err != nil {
+			writeConfigError(w, err)
+			return
+		}
 		protocol.WriteResult(w, http.StatusOK, items)
 		return
 	}
-	item, err := h.service.GetGray(formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId"), grayName)
+	item, err := h.service.GetGrayContext(r.Context(), formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId"), grayName)
 	if err != nil {
 		if h.mode == "console" && (errors.Is(err, configsvc.ErrGrayNotFound) || errors.Is(err, configsvc.ErrConfigNotInBeta)) {
 			protocol.WriteResult(w, http.StatusOK, nil)
@@ -452,7 +456,7 @@ func (h configHandler) grayPublish(w http.ResponseWriter, r *http.Request) {
 		GrayVersion:  formValue(r, "grayVersion"),
 		GrayPriority: priority,
 	}
-	if err := h.service.PublishGray(req); err != nil {
+	if err := h.service.PublishGrayContext(r.Context(), req); err != nil {
 		writeConfigError(w, err)
 		return
 	}
@@ -470,7 +474,7 @@ func (h configHandler) grayDelete(w http.ResponseWriter, r *http.Request) {
 		writeConfigError(w, configsvc.ErrMissingGrayName)
 		return
 	}
-	if err := h.service.DeleteGray(formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId"), grayName); err != nil {
+	if err := h.service.DeleteGrayContext(r.Context(), formValue(r, "namespaceId"), formValue(r, "groupName"), formValue(r, "dataId"), grayName); err != nil {
 		writeConfigError(w, err)
 		return
 	}
@@ -481,7 +485,7 @@ func (h configHandler) capacityQuery(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	cap, err := h.service.GetCapacity(formValue(r, "namespaceId"), formValue(r, "groupName"))
+	cap, err := h.service.GetCapacityContext(r.Context(), formValue(r, "namespaceId"), formValue(r, "groupName"))
 	if err != nil {
 		writeConfigError(w, err)
 		return
@@ -497,7 +501,7 @@ func (h configHandler) capacityUpdate(w http.ResponseWriter, r *http.Request) {
 	maxSize, _ := strconv.Atoi(formValue(r, "maxSize"))
 	maxAggrCount, _ := strconv.Atoi(formValue(r, "maxAggrCount"))
 	maxAggrSize, _ := strconv.Atoi(formValue(r, "maxAggrSize"))
-	if err := h.service.UpdateCapacity(
+	if err := h.service.UpdateCapacityContext(r.Context(),
 		formValue(r, "namespaceId"),
 		formValue(r, "groupName"),
 		quota, maxSize, maxAggrCount, maxAggrSize,
@@ -516,12 +520,16 @@ func (h configHandler) clientMetrics(w http.ResponseWriter, r *http.Request) {
 		writeConfigError(w, configsvc.ErrMissingIP)
 		return
 	}
-	metrics := h.service.ClientMetrics(
+	metrics, err := h.service.ClientMetricsStrictContext(r.Context(),
 		formValue(r, "ip"),
 		formValue(r, "namespaceId"),
 		formValue(r, "groupName"),
 		formValue(r, "dataId"),
 	)
+	if err != nil {
+		writeConfigError(w, err)
+		return
+	}
 	protocol.WriteResult(w, http.StatusOK, metrics)
 }
 
@@ -533,12 +541,16 @@ func (h configHandler) clusterClientMetrics(w http.ResponseWriter, r *http.Reque
 		writeConfigError(w, configsvc.ErrMissingIP)
 		return
 	}
-	metrics := h.service.ClusterClientMetrics(
+	metrics, err := h.service.ClusterClientMetricsStrictContext(r.Context(),
 		formValue(r, "ip"),
 		formValue(r, "namespaceId"),
 		formValue(r, "groupName"),
 		formValue(r, "dataId"),
 	)
+	if err != nil {
+		writeConfigError(w, err)
+		return
+	}
 	protocol.WriteResult(w, http.StatusOK, metrics)
 }
 
@@ -546,8 +558,10 @@ func (h configHandler) localCacheRefresh(w http.ResponseWriter, r *http.Request)
 	if !parseForm(w, r) {
 		return
 	}
-	// In standalone/redis mode, local cache is the in-memory store itself.
-	// This endpoint is a no-op that acknowledges the refresh request.
+	if err := h.service.RefreshState(r.Context()); err != nil {
+		writeConfigError(w, err)
+		return
+	}
 	protocol.WriteResult(w, http.StatusOK, map[string]any{
 		"refreshed": true,
 		"mode":      "standalone",
@@ -568,7 +582,7 @@ func (h configHandler) historyList(w http.ResponseWriter, r *http.Request) {
 		writeConfigError(w, err)
 		return
 	}
-	page, err := h.service.HistoryList(
+	page, err := h.service.HistoryListContext(r.Context(),
 		formValue(r, "namespaceId"),
 		formValue(r, "groupName"),
 		formValue(r, "dataId"),
@@ -586,7 +600,7 @@ func (h configHandler) historyDetail(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	item, err := h.service.HistoryDetail(
+	item, err := h.service.HistoryDetailContext(r.Context(),
 		formValue(r, "namespaceId"),
 		formValue(r, "groupName"),
 		formValue(r, "dataId"),
@@ -603,7 +617,7 @@ func (h configHandler) historyPrevious(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	item, err := h.service.PreviousHistory(
+	item, err := h.service.PreviousHistoryContext(r.Context(),
 		formValue(r, "namespaceId"),
 		formValue(r, "groupName"),
 		formValue(r, "dataId"),
@@ -620,7 +634,7 @@ func (h configHandler) historyConfigs(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	items, err := h.service.ConfigsByNamespace(formValue(r, "namespaceId"))
+	items, err := h.service.ConfigsByNamespaceContext(r.Context(), formValue(r, "namespaceId"))
 	if err != nil {
 		writeConfigError(w, err)
 		return
@@ -658,6 +672,9 @@ func parseRequiredPositiveInt(value, field string) (int, error) {
 }
 
 func writeConfigError(w http.ResponseWriter, err error) {
+	if writeStateFailure(w, err) {
+		return
+	}
 	status := http.StatusBadRequest
 	code := protocol.CodeParameterValidateError
 	switch {

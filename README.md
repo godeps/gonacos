@@ -24,8 +24,8 @@ another Go program; see Compatibility below for the supported scope.
   (Nacos AI extension).
 - **Application access**: independent `pkg/client`, `gonacos config` commands,
   and `gonacos run` startup environment injection.
-- **Persistence**: snapshot/restore all services to a single envelope; periodic
-  save to Redis or disk.
+- **Persistence**: transactional Config/Auth state in files or shared Redis;
+  all-service snapshots for export, migration and the remaining services.
 - **Embeddable**: import `github.com/godeps/gonacos/pkg/server` and run a
   Nacos-compatible service inside your own process.
 
@@ -81,6 +81,11 @@ upstream SDK's listener API for live updates. `--allow-anonymous` is an explicit
 local-development option. The embedding API keeps its previous default unless
 `WithAuthRequired(true)` is selected.
 
+Configuration and identity writes commit before success is returned. Shared
+Redis nodes check current permissions on each authorization decision; a storage
+outage returns a service error. See [storage and migration](docs/application-config.md#存储与恢复)
+for independent records, required shared keys, backup procedures and limits.
+
 ## Embed in your program
 
 Import `github.com/godeps/gonacos/pkg/server` and construct a `*server.Server`:
@@ -129,12 +134,13 @@ Options (`server.With*`):
 | `WithAddr(addr)` | `:8848` | HTTP listen address. Use `:0` to let the kernel pick a free port; `HTTPAddr()` reports the bound port. |
 | `WithGRPCAddr(addr)` | derived (`HTTP+1000`) | gRPC listen address. Use `:0` to let the kernel pick a free port; `GRPCAddr()` reports the bound port. |
 | `WithRedisAddr(addr)` | `""` (embedded) | Redis address. Empty = embedded miniredis (standalone). Non-empty = external Redis + cluster sync. |
-| `WithDataDir(dir)` | `<root>/.gonacos/data` | Directory for the embedded Redis disk dump. Ignored when `WithRedisAddr` is set. |
-| `WithSnapshotInterval(d)` | `30s` | Periodic snapshot save interval. |
+| `WithDataDir(dir)` | `<root>/.gonacos/data` | Directory for standalone state files and snapshots. Ignored when `WithRedisAddr` is set. |
+| `WithSnapshotInterval(d)` | `30s` | Periodic full-snapshot interval; Config/Auth writes commit separately. |
+| `WithStateRefreshInterval(d)` | `1s` | Recover missed Config notifications in Redis mode; negative disables background refresh. |
 | `WithRoot(root)` | `.` | Project root for OpenAPI contract enumeration (501 stubs for unimplemented endpoints). |
 | `WithAuthRequired(bool)` | embedding `false`; CLI `true` | Authenticate HTTP/gRPC business requests and authorize individual configurations by resource. |
 | `WithAdminPassword(password)` | unset | Initial administrator password; required for a new auth-required instance. |
-| `WithSnapshotEncryptionKey(key)` | unset | Raw 32-byte AES-GCM key for Redis and disk snapshots. |
+| `WithSnapshotEncryptionKey(key)` | unset | Raw 32-byte AES-GCM key for state records and snapshots. |
 | `WithAuthSecret(secret)` | random per-process | HMAC-SHA256 token signing secret. **Set this** when running multiple nodes that must verify each other's tokens. |
 | `WithTLS(certFile, keyFile)` | `""` (plaintext) | PEM-encoded cert + key for TLS on both HTTP and gRPC. gRPC negotiates HTTP/2 via ALPN. |
 | `WithLogger(l)` | stderr via `log` | Plug in a structured logger (zap, zerolog, slog) by wrapping it to match the `Logger` interface. Custom loggers are responsible for their own level filtering; use `WithLogLevel` for the default stderr logger. |
@@ -146,7 +152,7 @@ Options (`server.With*`):
 | `WithHTTPIdleTimeout(d)` | `120s` | Maximum idle (keep-alive) duration for HTTP connections. Pass `-1` to disable. |
 | `WithHTTPVerboseLog(bool)` | `false` | When `true`, log every HTTP request including health/metrics probes. When `false`, noisy paths are excluded. |
 | `WithLoginThrottle(maxFailures, failWindow, lockoutDuration)` | `0` (disabled) | Per-(client-IP, username) brute-force lockout on `/v3/auth/user/login`. Recommended production: `5, 5m, 15m`. |
-| `WithSnapshotBackupCount(n)` | `0` (disabled) | Retain the prior N disk-dump snapshots as `snapshot.1.json`, `snapshot.2.json`, ... so a corrupted latest snapshot can be recovered. Recommended: `5`. |
+| `WithSnapshotBackupCount(n)` | `0` (disabled) | Retain the prior N disk-dump snapshots as `snapshot.json.1`, `snapshot.json.2`, ... so a corrupted latest snapshot can be recovered. Recommended: `5`. |
 | `WithShutdownTimeout(d)` | `30s` | Maximum time Shutdown waits for in-flight handlers to complete before forcibly closing connections. Pass `-1` to wait forever (not recommended). |
 | `WithGRPCMaxFrameBytes(n)` | `4194304` (4 MiB) | Maximum payload size of a single gRPC frame the server accepts. A request declaring a larger frame is rejected with `RESOURCE_EXHAUSTED` before the body is read, preventing OOM attacks. Pass `-1` to disable (not recommended). |
 | `WithMaxConns(n)` | `10000` | Maximum concurrent TCP connections across HTTP + gRPC. When the cap is reached, new connections are immediately closed (reset). Prevents connection-flood attacks from exhausting the file descriptor limit. Pass `-1` to disable (not recommended). |
@@ -158,6 +164,7 @@ Environment variable fallbacks (used when the corresponding option is not set):
 | `GONACOS_REDIS_ADDR` | `WithRedisAddr` |
 | `GONACOS_DATA_DIR` | `WithDataDir` |
 | `GONACOS_SNAPSHOT_INTERVAL` | `WithSnapshotInterval` |
+| `GONACOS_STATE_REFRESH_INTERVAL` | `WithStateRefreshInterval` |
 | `GONACOS_AUTH_REQUIRED` | `WithAuthRequired` for embedders; CLI chooses its policy explicitly |
 | `GONACOS_ADMIN_PASSWORD` | `WithAdminPassword` |
 | `GONACOS_SNAPSHOT_ENCRYPTION_KEY` | `WithSnapshotEncryptionKey`, standard Base64 encoding of 32 bytes |
@@ -199,8 +206,8 @@ below through options or environment variables for your deployment.
   prevent slowloris-style attacks and reclaim idle keep-alive connections.
   `ReadHeaderTimeout` is hardcoded to 5s.
 - **Readiness probe** (`GET /v3/console/health/readiness`,
-  `GET /v3/admin/core/state/readiness`): pings the Redis client (external or
-  embedded) and returns 503 when Redis is unreachable. Load balancers should
+  `GET /v3/admin/core/state/readiness`): checks Redis connectivity and the Config/Auth records,
+  returning 503 when storage is unreachable, missing or corrupt. Load balancers should
   gate traffic on this endpoint — a node that can't persist state should not
   receive writes. Liveness (`/liveness`) is unchanged: it returns 200 as
   long as the process is alive, regardless of dependency state.
@@ -230,7 +237,7 @@ below through options or environment variables for your deployment.
 - **Atomic snapshot writes + backup rotation** (`WithSnapshotBackupCount`):
   disk dumps are written via temp-file-then-rename so a crash mid-write
   cannot corrupt the dump file. When `n > 0`, the prior N snapshots are
-  retained as `snapshot.1.json`, `snapshot.2.json`, ... so a corrupted
+  retained as `snapshot.json.1`, `snapshot.json.2`, ... so a corrupted
   latest snapshot can be recovered from the previous one.
 - **gRPC frame size cap** (`WithGRPCMaxFrameBytes`, default 4 MiB): a peer
   declaring a larger frame is rejected with `RESOURCE_EXHAUSTED` before any

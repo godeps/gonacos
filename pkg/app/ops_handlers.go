@@ -147,9 +147,12 @@ func (h opsHandler) backup(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	env, err := h.coordinator.Snapshot()
+	env, err := h.coordinator.SnapshotContext(r.Context())
 	if err != nil {
 		auditLog(h.audit, r, AuditActionBackup, "", err.Error(), AuditResultFailure)
+		if writeStateFailure(w, err) {
+			return
+		}
 		protocol.WriteError(w, http.StatusInternalServerError, protocol.Error{
 			Code:    500,
 			Message: err.Error(),
@@ -159,6 +162,9 @@ func (h opsHandler) backup(w http.ResponseWriter, r *http.Request) {
 	body, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {
 		auditLog(h.audit, r, AuditActionBackup, "", err.Error(), AuditResultFailure)
+		if writeStateFailure(w, err) {
+			return
+		}
 		protocol.WriteError(w, http.StatusInternalServerError, protocol.Error{
 			Code:    500,
 			Message: err.Error(),
@@ -190,8 +196,11 @@ func (h opsHandler) restore(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if err := h.coordinator.Restore(&env); err != nil {
+	if err := h.coordinator.RestoreContext(r.Context(), &env); err != nil {
 		auditLog(h.audit, r, AuditActionRestore, "", err.Error(), AuditResultFailure)
+		if writeStateFailure(w, err) {
+			return
+		}
 		protocol.WriteError(w, http.StatusInternalServerError, protocol.Error{
 			Code:    500,
 			Message: err.Error(),

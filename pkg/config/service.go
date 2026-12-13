@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -176,9 +177,8 @@ type ListenerInfo struct {
 	ListenersStatus map[string]string `json:"listenersStatus"`
 }
 
-// Capacity tracks the per-group config limits. In standalone mode the limits
-// are advisory — the service does not enforce them on publish, but they are
-// queryable and updatable so the console can display and manage them.
+// Capacity tracks per-group config limits enforced during publication. Usage
+// is calculated from the current committed config state when queried.
 type Capacity struct {
 	NamespaceID      string `json:"namespaceId"`
 	GroupName        string `json:"groupName"`
@@ -193,6 +193,7 @@ type Capacity struct {
 }
 
 type Service struct {
+	state         stateBinding
 	mu            sync.RWMutex
 	nextID        int64
 	nextHistoryID int64
@@ -208,14 +209,18 @@ type Service struct {
 // SetSyncFunc installs a hook that is invoked after local writes. The hook
 // receives a JSON-serialized payload. Remote applies bypass the hook.
 func (s *Service) SetSyncFunc(f func(action string, payload []byte) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.syncFunc = f
 }
 
 // SetPushFunc installs a hook invoked after local writes to notify the push
 // layer that a config has changed. The push layer uses this to push
-// ConfigChangeNotifyRequest frames to subscribed SDK clients. Remote applies
-// bypass the hook to avoid echo loops.
+// ConfigChangeNotifyRequest frames to subscribed SDK clients. With a state
+// store attached, remote refreshes also notify committed changes.
 func (s *Service) SetPushFunc(f func(namespaceID, groupName, dataID string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.pushFunc = f
 }
 
@@ -235,14 +240,9 @@ type grayKey struct {
 }
 
 func NewService() *Service {
-	return &Service{
-		nextID:        1,
-		nextHistoryID: 1,
-		items:         map[key]Item{},
-		betaItems:     map[grayKey]BetaItem{},
-		listeners:     newListenerRegistry(),
-		capacity:      map[key]Capacity{},
-	}
+	s := newMemoryService()
+	s.listeners = newListenerRegistry()
+	return s
 }
 
 // Stop releases background resources associated with the service.
@@ -286,7 +286,8 @@ func (s *Service) ListenersByIP(ip, namespaceID string) map[string]string {
 //   - the config no longer exists but the client still holds a non-empty md5.
 //
 // Each context also refreshes the listener registry so /v3/admin/cs/listener
-// reports accurate IPs. The return slice is empty when nothing changed.
+// reports accurate IPs. The return slice is empty when nothing changed. This
+// method reads the local cache; use BatchListenStrict for authoritative reads.
 func (s *Service) BatchListen(ip string, contexts []ConfigListenContext) []ChangedConfig {
 	changed := make([]ChangedConfig, 0, len(contexts))
 	for _, ctx := range contexts {
@@ -296,7 +297,7 @@ func (s *Service) BatchListen(ip string, contexts []ConfigListenContext) []Chang
 		if groupName == "" || dataID == "" {
 			continue
 		}
-		item, _, err := s.GetForClient(ip, namespaceID, groupName, dataID)
+		item, _, err := s.getForClientMemory(ip, namespaceID, groupName, dataID)
 		if err != nil {
 			// Config missing on server. Only report a change if the client
 			// believed it existed (non-empty md5) so the SDK can drop it.
@@ -322,6 +323,17 @@ func (s *Service) BatchListen(ip string, contexts []ConfigListenContext) []Chang
 // explicit capacity has been set, default values are returned with usage
 // computed from the current config count.
 func (s *Service) GetCapacity(namespaceID, groupName string) (Capacity, error) {
+	return s.GetCapacityContext(context.Background(), namespaceID, groupName)
+}
+
+// GetCapacityContext is the context-aware version of GetCapacity.
+func (s *Service) GetCapacityContext(ctx context.Context, namespaceID, groupName string) (Capacity, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return Capacity{}, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return Capacity{}, err
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName = strings.TrimSpace(groupName)
 	if groupName == "" {
@@ -349,6 +361,19 @@ func (s *Service) GetCapacity(namespaceID, groupName string) (Capacity, error) {
 
 // UpdateCapacity sets the capacity limits for a namespace/group.
 func (s *Service) UpdateCapacity(namespaceID, groupName string, quota, maxSize, maxAggrCount, maxAggrSize int) error {
+	return s.UpdateCapacityContext(context.Background(), namespaceID, groupName, quota, maxSize, maxAggrCount, maxAggrSize)
+}
+
+// UpdateCapacityContext is the context-aware version of UpdateCapacity.
+func (s *Service) UpdateCapacityContext(ctx context.Context, namespaceID, groupName string, quota, maxSize, maxAggrCount, maxAggrSize int) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	if s.stateStore() != nil {
+		return s.updateStateContext(ctx, func(candidate *Service) error {
+			return candidate.UpdateCapacity(namespaceID, groupName, quota, maxSize, maxAggrCount, maxAggrSize)
+		})
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName = strings.TrimSpace(groupName)
 	if groupName == "" {
@@ -492,8 +517,19 @@ func (s *Service) CountAllByNamespace() map[string]int {
 }
 
 func (s *Service) Publish(req PublishRequest) error {
+	return s.PublishContext(context.Background(), req)
+}
+
+// PublishContext is the context-aware version of Publish.
+func (s *Service) PublishContext(ctx context.Context, req PublishRequest) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	if s.stateStore() != nil {
+		return s.updateStateContext(ctx, func(candidate *Service) error { return candidate.Publish(req) })
+	}
 	if strings.TrimSpace(req.BetaIPs) != "" {
-		return s.PublishBeta(req)
+		return s.PublishBetaContext(ctx, req)
 	}
 	req.NamespaceID = normalizeNamespace(req.NamespaceID)
 	req.GroupName = strings.TrimSpace(req.GroupName)
@@ -547,6 +583,17 @@ func (s *Service) Publish(req PublishRequest) error {
 // ApplyRemotePublish stores a config received from another node without
 // re-publishing the change (avoids infinite sync loops).
 func (s *Service) ApplyRemotePublish(req PublishRequest) error {
+	return s.ApplyRemotePublishContext(context.Background(), req)
+}
+
+// ApplyRemotePublishContext is the context-aware version of ApplyRemotePublish.
+func (s *Service) ApplyRemotePublishContext(ctx context.Context, req PublishRequest) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	if s.stateStore() != nil {
+		return s.RefreshState(ctx)
+	}
 	req.NamespaceID = normalizeNamespace(req.NamespaceID)
 	req.GroupName = strings.TrimSpace(req.GroupName)
 	req.DataID = strings.TrimSpace(req.DataID)
@@ -591,14 +638,17 @@ func (s *Service) ApplyRemotePublish(req PublishRequest) error {
 }
 
 func (s *Service) notifySync(action string, payload any) {
-	if s.syncFunc == nil {
+	s.mu.RLock()
+	callback := s.syncFunc
+	s.mu.RUnlock()
+	if callback == nil {
 		return
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
-	_ = s.syncFunc(action, data)
+	_ = callback(action, data)
 }
 
 // notifyPush fires the push callback for a config change. Called after
@@ -607,14 +657,24 @@ func (s *Service) notifySync(action string, payload any) {
 // applies call this too — the push layer skips the originating connection
 // by checking the event's NodeID.
 func (s *Service) notifyPush(namespaceID, groupName, dataID string) {
-	if s.pushFunc == nil {
-		return
+	s.mu.RLock()
+	callback := s.pushFunc
+	s.mu.RUnlock()
+	if callback != nil {
+		callback(namespaceID, groupName, dataID)
 	}
-	s.pushFunc(namespaceID, groupName, dataID)
 }
 
 func (s *Service) PublishBeta(req PublishRequest) error {
-	return s.PublishGray(GrayRequest{
+	return s.PublishBetaContext(context.Background(), req)
+}
+
+// PublishBetaContext is the context-aware version of PublishBeta.
+func (s *Service) PublishBetaContext(ctx context.Context, req PublishRequest) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	return s.PublishGrayContext(ctx, GrayRequest{
 		PublishRequest: req,
 		GrayName:       "beta",
 		GrayRule:       buildBetaRule(req.BetaIPs),
@@ -637,6 +697,17 @@ type GrayRequest struct {
 // gray rule receive the gray content instead of the regular config. The
 // legacy beta publish is a special case with GrayName="beta".
 func (s *Service) PublishGray(req GrayRequest) error {
+	return s.PublishGrayContext(context.Background(), req)
+}
+
+// PublishGrayContext is the context-aware version of PublishGray.
+func (s *Service) PublishGrayContext(ctx context.Context, req GrayRequest) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	if s.stateStore() != nil {
+		return s.updateStateContext(ctx, func(candidate *Service) error { return candidate.PublishGray(req) })
+	}
 	req.NamespaceID = normalizeNamespace(req.NamespaceID)
 	req.GroupName = strings.TrimSpace(req.GroupName)
 	req.DataID = strings.TrimSpace(req.DataID)
@@ -693,7 +764,15 @@ func (s *Service) PublishGray(req GrayRequest) error {
 }
 
 func (s *Service) GetBeta(namespaceID, groupName, dataID string) (BetaItem, error) {
-	item, err := s.GetGray(namespaceID, groupName, dataID, "beta")
+	return s.GetBetaContext(context.Background(), namespaceID, groupName, dataID)
+}
+
+// GetBetaContext is the context-aware version of GetBeta.
+func (s *Service) GetBetaContext(ctx context.Context, namespaceID, groupName, dataID string) (BetaItem, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return BetaItem{}, err
+	}
+	item, err := s.GetGrayContext(ctx, namespaceID, groupName, dataID, "beta")
 	if errors.Is(err, ErrGrayNotFound) {
 		return BetaItem{}, ErrConfigNotInBeta
 	}
@@ -702,6 +781,17 @@ func (s *Service) GetBeta(namespaceID, groupName, dataID string) (BetaItem, erro
 
 // GetGray returns the named gray config for the given config key.
 func (s *Service) GetGray(namespaceID, groupName, dataID, grayName string) (BetaItem, error) {
+	return s.GetGrayContext(context.Background(), namespaceID, groupName, dataID, grayName)
+}
+
+// GetGrayContext is the context-aware version of GetGray.
+func (s *Service) GetGrayContext(ctx context.Context, namespaceID, groupName, dataID, grayName string) (BetaItem, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return BetaItem{}, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return BetaItem{}, err
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName, dataID = strings.TrimSpace(groupName), strings.TrimSpace(dataID)
 	grayName = strings.TrimSpace(grayName)
@@ -723,11 +813,30 @@ func (s *Service) GetGray(namespaceID, groupName, dataID, grayName string) (Beta
 }
 
 func (s *Service) DeleteBeta(namespaceID, groupName, dataID string) error {
-	return s.DeleteGray(namespaceID, groupName, dataID, "beta")
+	return s.DeleteBetaContext(context.Background(), namespaceID, groupName, dataID)
+}
+
+// DeleteBetaContext is the context-aware version of DeleteBeta.
+func (s *Service) DeleteBetaContext(ctx context.Context, namespaceID, groupName, dataID string) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	return s.DeleteGrayContext(ctx, namespaceID, groupName, dataID, "beta")
 }
 
 // DeleteGray removes a named gray config.
 func (s *Service) DeleteGray(namespaceID, groupName, dataID, grayName string) error {
+	return s.DeleteGrayContext(context.Background(), namespaceID, groupName, dataID, grayName)
+}
+
+// DeleteGrayContext is the context-aware version of DeleteGray.
+func (s *Service) DeleteGrayContext(ctx context.Context, namespaceID, groupName, dataID, grayName string) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	if s.stateStore() != nil {
+		return s.updateStateContext(ctx, func(candidate *Service) error { return candidate.DeleteGray(namespaceID, groupName, dataID, grayName) })
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName, dataID = strings.TrimSpace(groupName), strings.TrimSpace(dataID)
 	grayName = strings.TrimSpace(grayName)
@@ -815,6 +924,21 @@ func (s *Service) ListBeta(namespaceID string) []BetaItem {
 // any gray version matches the client (by IP rule), the gray content is
 // returned. Otherwise the regular config is returned.
 func (s *Service) GetForClient(ip, namespaceID, groupName, dataID string) (Item, bool, error) {
+	return s.GetForClientContext(context.Background(), ip, namespaceID, groupName, dataID)
+}
+
+// GetForClientContext is the context-aware version of GetForClient.
+func (s *Service) GetForClientContext(ctx context.Context, ip, namespaceID, groupName, dataID string) (Item, bool, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return Item{}, false, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return Item{}, false, err
+	}
+	return s.getForClientMemory(ip, namespaceID, groupName, dataID)
+}
+
+func (s *Service) getForClientMemory(ip, namespaceID, groupName, dataID string) (Item, bool, error) {
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName, dataID = strings.TrimSpace(groupName), strings.TrimSpace(dataID)
 	if err := validateIdentity(namespaceID, groupName, dataID); err != nil {
@@ -841,7 +965,15 @@ func (s *Service) GetForClient(ip, namespaceID, groupName, dataID string) (Item,
 
 // ApplyRemotePublishBeta stores a beta config received from another node.
 func (s *Service) ApplyRemotePublishBeta(req PublishRequest) error {
-	return s.ApplyRemotePublishGray(GrayRequest{
+	return s.ApplyRemotePublishBetaContext(context.Background(), req)
+}
+
+// ApplyRemotePublishBetaContext is the context-aware version of ApplyRemotePublishBeta.
+func (s *Service) ApplyRemotePublishBetaContext(ctx context.Context, req PublishRequest) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	return s.ApplyRemotePublishGrayContext(ctx, GrayRequest{
 		PublishRequest: req,
 		GrayName:       "beta",
 		GrayRule:       buildBetaRule(req.BetaIPs),
@@ -851,6 +983,17 @@ func (s *Service) ApplyRemotePublishBeta(req PublishRequest) error {
 // ApplyRemotePublishGray stores a gray config received from another node
 // without re-publishing the change (avoids infinite sync loops).
 func (s *Service) ApplyRemotePublishGray(req GrayRequest) error {
+	return s.ApplyRemotePublishGrayContext(context.Background(), req)
+}
+
+// ApplyRemotePublishGrayContext is the context-aware version of ApplyRemotePublishGray.
+func (s *Service) ApplyRemotePublishGrayContext(ctx context.Context, req GrayRequest) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	if s.stateStore() != nil {
+		return s.RefreshState(ctx)
+	}
 	req.NamespaceID = normalizeNamespace(req.NamespaceID)
 	req.GroupName = strings.TrimSpace(req.GroupName)
 	req.DataID = strings.TrimSpace(req.DataID)
@@ -897,11 +1040,30 @@ func (s *Service) ApplyRemotePublishGray(req GrayRequest) error {
 
 // ApplyRemoteDeleteBeta removes a beta config received from another node.
 func (s *Service) ApplyRemoteDeleteBeta(namespaceID, groupName, dataID string) error {
-	return s.ApplyRemoteDeleteGray(namespaceID, groupName, dataID, "beta")
+	return s.ApplyRemoteDeleteBetaContext(context.Background(), namespaceID, groupName, dataID)
+}
+
+// ApplyRemoteDeleteBetaContext is the context-aware version of ApplyRemoteDeleteBeta.
+func (s *Service) ApplyRemoteDeleteBetaContext(ctx context.Context, namespaceID, groupName, dataID string) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	return s.ApplyRemoteDeleteGrayContext(ctx, namespaceID, groupName, dataID, "beta")
 }
 
 // ApplyRemoteDeleteGray removes a named gray config received from another node.
 func (s *Service) ApplyRemoteDeleteGray(namespaceID, groupName, dataID, grayName string) error {
+	return s.ApplyRemoteDeleteGrayContext(context.Background(), namespaceID, groupName, dataID, grayName)
+}
+
+// ApplyRemoteDeleteGrayContext is the context-aware version of ApplyRemoteDeleteGray.
+func (s *Service) ApplyRemoteDeleteGrayContext(ctx context.Context, namespaceID, groupName, dataID, grayName string) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	if s.stateStore() != nil {
+		return s.RefreshState(ctx)
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName, dataID = strings.TrimSpace(groupName), strings.TrimSpace(dataID)
 	grayName = strings.TrimSpace(grayName)
@@ -918,6 +1080,19 @@ func (s *Service) ApplyRemoteDeleteGray(namespaceID, groupName, dataID, grayName
 }
 
 func (s *Service) UpdateMetadata(namespaceID, groupName, dataID, desc, tags string) error {
+	return s.UpdateMetadataContext(context.Background(), namespaceID, groupName, dataID, desc, tags)
+}
+
+// UpdateMetadataContext is the context-aware version of UpdateMetadata.
+func (s *Service) UpdateMetadataContext(ctx context.Context, namespaceID, groupName, dataID, desc, tags string) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	if s.stateStore() != nil {
+		return s.updateStateContext(ctx, func(candidate *Service) error {
+			return candidate.UpdateMetadata(namespaceID, groupName, dataID, desc, tags)
+		})
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName, dataID = strings.TrimSpace(groupName), strings.TrimSpace(dataID)
 	if err := validateIdentity(namespaceID, groupName, dataID); err != nil {
@@ -941,6 +1116,21 @@ func (s *Service) UpdateMetadata(namespaceID, groupName, dataID, desc, tags stri
 }
 
 func (s *Service) Get(namespaceID, groupName, dataID string) (Item, error) {
+	return s.GetContext(context.Background(), namespaceID, groupName, dataID)
+}
+
+// GetContext is the context-aware version of Get.
+func (s *Service) GetContext(ctx context.Context, namespaceID, groupName, dataID string) (Item, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return Item{}, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return Item{}, err
+	}
+	return s.getMemory(namespaceID, groupName, dataID)
+}
+
+func (s *Service) getMemory(namespaceID, groupName, dataID string) (Item, error) {
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName, dataID = strings.TrimSpace(groupName), strings.TrimSpace(dataID)
 	if err := validateIdentity(namespaceID, groupName, dataID); err != nil {
@@ -958,6 +1148,17 @@ func (s *Service) Get(namespaceID, groupName, dataID string) (Item, error) {
 }
 
 func (s *Service) Delete(namespaceID, groupName, dataID string) error {
+	return s.DeleteContext(context.Background(), namespaceID, groupName, dataID)
+}
+
+// DeleteContext is the context-aware version of Delete.
+func (s *Service) DeleteContext(ctx context.Context, namespaceID, groupName, dataID string) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	if s.stateStore() != nil {
+		return s.updateStateContext(ctx, func(candidate *Service) error { return candidate.Delete(namespaceID, groupName, dataID) })
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName, dataID = strings.TrimSpace(groupName), strings.TrimSpace(dataID)
 	if err := validateIdentity(namespaceID, groupName, dataID); err != nil {
@@ -984,6 +1185,17 @@ func (s *Service) Delete(namespaceID, groupName, dataID string) error {
 // ApplyRemoteDelete removes a config received from another node without
 // re-publishing the change.
 func (s *Service) ApplyRemoteDelete(namespaceID, groupName, dataID string) error {
+	return s.ApplyRemoteDeleteContext(context.Background(), namespaceID, groupName, dataID)
+}
+
+// ApplyRemoteDeleteContext is the context-aware version of ApplyRemoteDelete.
+func (s *Service) ApplyRemoteDeleteContext(ctx context.Context, namespaceID, groupName, dataID string) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	if s.stateStore() != nil {
+		return s.RefreshState(ctx)
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName, dataID = strings.TrimSpace(groupName), strings.TrimSpace(dataID)
 	if err := validateIdentity(namespaceID, groupName, dataID); err != nil {
@@ -997,6 +1209,17 @@ func (s *Service) ApplyRemoteDelete(namespaceID, groupName, dataID string) error
 }
 
 func (s *Service) DeleteByIDs(ids []string) error {
+	return s.DeleteByIDsContext(context.Background(), ids)
+}
+
+// DeleteByIDsContext is the context-aware version of DeleteByIDs.
+func (s *Service) DeleteByIDsContext(ctx context.Context, ids []string) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
+	}
+	if s.stateStore() != nil {
+		return s.updateStateContext(ctx, func(candidate *Service) error { return candidate.DeleteByIDs(ids) })
+	}
 	if len(ids) == 0 {
 		return ErrMissingIDs
 	}
@@ -1025,6 +1248,26 @@ func (s *Service) DeleteByIDs(ids []string) error {
 }
 
 func (s *Service) Clone(requests []CloneRequest) (CloneResult, error) {
+	return s.CloneContext(context.Background(), requests)
+}
+
+// CloneContext is the context-aware version of Clone.
+func (s *Service) CloneContext(ctx context.Context, requests []CloneRequest) (CloneResult, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return CloneResult{}, err
+	}
+	if s.stateStore() != nil {
+		var result CloneResult
+		err := s.updateStateContext(ctx, func(candidate *Service) error {
+			var err error
+			result, err = candidate.Clone(requests)
+			return err
+		})
+		if err != nil {
+			return CloneResult{}, err
+		}
+		return result, nil
+	}
 	if len(requests) == 0 {
 		return CloneResult{}, ErrNoSelectedConfig
 	}
@@ -1084,6 +1327,17 @@ func (s *Service) Clone(requests []CloneRequest) (CloneResult, error) {
 }
 
 func (s *Service) List(namespaceID, groupName, dataID, search string, pageNo, pageSize int) (Page, error) {
+	return s.ListContext(context.Background(), namespaceID, groupName, dataID, search, pageNo, pageSize)
+}
+
+// ListContext is the context-aware version of List.
+func (s *Service) ListContext(ctx context.Context, namespaceID, groupName, dataID, search string, pageNo, pageSize int) (Page, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return Page{}, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return Page{}, err
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	if !validNamespace(namespaceID) {
 		return Page{}, ErrInvalidNamespace
@@ -1150,6 +1404,17 @@ func (s *Service) List(namespaceID, groupName, dataID, search string, pageNo, pa
 // substring. The search is case-insensitive. Results exclude the content
 // itself (BasicInfo only) to keep responses small.
 func (s *Service) SearchByContent(namespaceID, content string, pageNo, pageSize int) (Page, error) {
+	return s.SearchByContentContext(context.Background(), namespaceID, content, pageNo, pageSize)
+}
+
+// SearchByContentContext is the context-aware version of SearchByContent.
+func (s *Service) SearchByContentContext(ctx context.Context, namespaceID, content string, pageNo, pageSize int) (Page, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return Page{}, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return Page{}, err
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	if !validNamespace(namespaceID) {
 		return Page{}, ErrInvalidNamespace
@@ -1216,6 +1481,17 @@ func (s *Service) SearchByContent(namespaceID, content string, pageNo, pageSize 
 }
 
 func (s *Service) GetByIDs(namespaceID string, ids []string) ([]Item, error) {
+	return s.GetByIDsContext(context.Background(), namespaceID, ids)
+}
+
+// GetByIDsContext is the context-aware version of GetByIDs.
+func (s *Service) GetByIDsContext(ctx context.Context, namespaceID string, ids []string) ([]Item, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return nil, err
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	if !validNamespace(namespaceID) {
 		return nil, ErrInvalidNamespace
@@ -1247,6 +1523,26 @@ func (s *Service) GetByIDs(namespaceID string, ids []string) ([]Item, error) {
 }
 
 func (s *Service) Import(entries []ImportEntry, policy string) (ImportResult, error) {
+	return s.ImportContext(context.Background(), entries, policy)
+}
+
+// ImportContext is the context-aware version of Import.
+func (s *Service) ImportContext(ctx context.Context, entries []ImportEntry, policy string) (ImportResult, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return ImportResult{}, err
+	}
+	if s.stateStore() != nil {
+		var result ImportResult
+		err := s.updateStateContext(ctx, func(candidate *Service) error {
+			var err error
+			result, err = candidate.Import(entries, policy)
+			return err
+		})
+		if err != nil {
+			return ImportResult{}, err
+		}
+		return result, nil
+	}
 	if len(entries) == 0 {
 		return ImportResult{}, ErrImportDataEmpty
 	}
@@ -1263,14 +1559,14 @@ func (s *Service) Import(entries []ImportEntry, policy string) (ImportResult, er
 			AppName:     entry.AppName,
 		}
 		if strings.EqualFold(policy, "ABORT") {
-			if _, err := s.Get(req.NamespaceID, req.GroupName, req.DataID); err == nil {
+			if _, err := s.GetContext(ctx, req.NamespaceID, req.GroupName, req.DataID); err == nil {
 				result.SkipCount++
 				continue
 			} else if !errors.Is(err, ErrConfigNotFound) {
 				return result, err
 			}
 		}
-		if err := s.Publish(req); err != nil {
+		if err := s.PublishContext(ctx, req); err != nil {
 			return result, err
 		}
 		result.SuccCount++
@@ -1279,6 +1575,17 @@ func (s *Service) Import(entries []ImportEntry, policy string) (ImportResult, er
 }
 
 func (s *Service) HistoryList(namespaceID, groupName, dataID string, pageNo, pageSize int) (HistoryPage, error) {
+	return s.HistoryListContext(context.Background(), namespaceID, groupName, dataID, pageNo, pageSize)
+}
+
+// HistoryListContext is the context-aware version of HistoryList.
+func (s *Service) HistoryListContext(ctx context.Context, namespaceID, groupName, dataID string, pageNo, pageSize int) (HistoryPage, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return HistoryPage{}, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return HistoryPage{}, err
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName, dataID = strings.TrimSpace(groupName), strings.TrimSpace(dataID)
 	if err := validateIdentity(namespaceID, groupName, dataID); err != nil {
@@ -1307,6 +1614,17 @@ func (s *Service) HistoryList(namespaceID, groupName, dataID string, pageNo, pag
 }
 
 func (s *Service) HistoryDetail(namespaceID, groupName, dataID, historyID string) (HistoryItem, error) {
+	return s.HistoryDetailContext(context.Background(), namespaceID, groupName, dataID, historyID)
+}
+
+// HistoryDetailContext is the context-aware version of HistoryDetail.
+func (s *Service) HistoryDetailContext(ctx context.Context, namespaceID, groupName, dataID, historyID string) (HistoryItem, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return HistoryItem{}, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return HistoryItem{}, err
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName, dataID = strings.TrimSpace(groupName), strings.TrimSpace(dataID)
 	if err := validateIdentity(namespaceID, groupName, dataID); err != nil {
@@ -1333,6 +1651,17 @@ func (s *Service) HistoryDetail(namespaceID, groupName, dataID, historyID string
 }
 
 func (s *Service) PreviousHistory(namespaceID, groupName, dataID, configID string) (HistoryItem, error) {
+	return s.PreviousHistoryContext(context.Background(), namespaceID, groupName, dataID, configID)
+}
+
+// PreviousHistoryContext is the context-aware version of PreviousHistory.
+func (s *Service) PreviousHistoryContext(ctx context.Context, namespaceID, groupName, dataID, configID string) (HistoryItem, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return HistoryItem{}, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return HistoryItem{}, err
+	}
 	namespaceID = normalizeNamespace(namespaceID)
 	groupName, dataID = strings.TrimSpace(groupName), strings.TrimSpace(dataID)
 	if err := validateIdentity(namespaceID, groupName, dataID); err != nil {
@@ -1360,6 +1689,17 @@ func (s *Service) PreviousHistory(namespaceID, groupName, dataID, configID strin
 }
 
 func (s *Service) ConfigsByNamespace(namespaceID string) ([]BasicInfo, error) {
+	return s.ConfigsByNamespaceContext(context.Background(), namespaceID)
+}
+
+// ConfigsByNamespaceContext is the context-aware version of ConfigsByNamespace.
+func (s *Service) ConfigsByNamespaceContext(ctx context.Context, namespaceID string) ([]BasicInfo, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return nil, err
+	}
 	namespaceID = strings.TrimSpace(namespaceID)
 	if namespaceID == "" {
 		return nil, ErrMissingNamespace

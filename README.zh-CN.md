@@ -14,7 +14,7 @@ GoNacos 是用 Go 实现、面向 Nacos v3 HTTP 和 gRPC 协议的配置与服�
 - **集群**:standalone(内嵌 miniredis)或基于 Redis pub/sub 的多节点同步。
 - **AI 注册中心**:prompts、skills、agent specs、MCP servers、A2A agents(Nacos AI 扩展)。
 - **应用接入**:`pkg/client` 单项配置读写，`gonacos config` 命令，`gonacos run` 启动注入。
-- **持久化**:全服务快照/恢复到单一 envelope;周期性保存到 Redis 或磁盘。
+- **持久化**：配置和身份数据使用文件或 Redis 事务保存；全量快照用于导出、迁移和其他服务保存。
 - **可嵌入**:`import "github.com/godeps/gonacos/pkg/server"` 即可在自己进程内跑一个 Nacos 兼容服务。
 
 ## 安装
@@ -65,6 +65,9 @@ export GONACOS_USERNAME=nacos
 本地开发可显式使用 `--allow-anonymous`。嵌入 API 保持原默认行为，
 需要认证时设置 `WithAuthRequired(true)`。
 
+配置和身份修改在存储确认后返回成功。多节点每次鉴权读取当前权限，存储故障返回服务错误。
+独立状态文件、共享密钥、升级及恢复方法见[应用配置接入](docs/application-config.md#存储与恢复)。
+
 ## 嵌入到你的程序
 
 `import "github.com/godeps/gonacos/pkg/server"`,构造 `*server.Server`:
@@ -113,12 +116,13 @@ func main() {
 | `WithAddr(addr)` | `:8848` | HTTP 监听地址。用 `:0` 让内核选空闲端口,`HTTPAddr()` 返回实际端口。 |
 | `WithGRPCAddr(addr)` | 派生(`HTTP+1000`) | gRPC 监听地址。用 `:0` 让内核选空闲端口,`GRPCAddr()` 返回实际端口。 |
 | `WithRedisAddr(addr)` | `""`(内嵌) | Redis 地址。空 = 内嵌 miniredis(standalone)。非空 = 外部 Redis + 集群同步。 |
-| `WithDataDir(dir)` | `<root>/.gonacos/data` | 内嵌 Redis 磁盘 dump 目录。`WithRedisAddr` 设置时忽略。 |
-| `WithSnapshotInterval(d)` | `30s` | 周期性快照保存间隔。 |
+| `WithDataDir(dir)` | `<root>/.gonacos/data` | 单实例状态文件和快照目录。`WithRedisAddr` 设置时忽略。 |
+| `WithSnapshotInterval(d)` | `30s` | 全量快照间隔；配置和身份修改单独提交。 |
+| `WithStateRefreshInterval(d)` | `1s` | Redis 模式恢复遗漏的配置通知；负值关闭后台刷新。 |
 | `WithRoot(root)` | `.` | 项目根目录,用于 OpenAPI 接口枚举(为未实现端点注册 501 stub)。 |
 | `WithAuthRequired(bool)` | 嵌入默认 `false`，CLI 默认 `true` | 普通 HTTP/gRPC 业务认证，单项配置按资源授权。 |
 | `WithAdminPassword(password)` | 无 | 新实例管理员密码；严格模式首次启动必须提供。 |
-| `WithSnapshotEncryptionKey(key)` | 不加密 | 原始 32 字节 AES-GCM 密钥，加密 Redis 和磁盘快照。 |
+| `WithSnapshotEncryptionKey(key)` | 不加密 | 原始 32 字节 AES-GCM 密钥，加密独立状态记录和全量快照。 |
 | `WithAuthSecret(secret)` | 每进程随机 | HMAC-SHA256 token 签名密钥。多节点集群必须设置相同密钥,才能互相校验 token。 |
 | `WithTLS(certFile, keyFile)` | `""`(明文) | PEM 编码的证书 + 私钥,HTTP 和 gRPC 同时启用 TLS。gRPC 通过 ALPN 协商 HTTP/2。 |
 | `WithLogger(l)` | stderr 经 `log` 输出 | 注入结构化日志(zap、zerolog、slog),包装成 `Logger` 接口即可。 |
@@ -136,6 +140,7 @@ func main() {
 | `GONACOS_REDIS_ADDR` | `WithRedisAddr` |
 | `GONACOS_DATA_DIR` | `WithDataDir` |
 | `GONACOS_SNAPSHOT_INTERVAL` | `WithSnapshotInterval` |
+| `GONACOS_STATE_REFRESH_INTERVAL` | `WithStateRefreshInterval` |
 | `GONACOS_AUTH_REQUIRED` | 嵌入 API 的 `WithAuthRequired`；CLI 使用显式策略 |
 | `GONACOS_ADMIN_PASSWORD` | `WithAdminPassword` |
 | `GONACOS_SNAPSHOT_ENCRYPTION_KEY` | `WithSnapshotEncryptionKey`，标准 Base64 编码的 32 字节密钥 |
@@ -154,7 +159,7 @@ CLI 默认要求认证并检查快照恢复错误；嵌入模式保留兼容默�
 - **按 IP 限流**(`WithHTTPRateLimit`):基于 `golang.org/x/time/rate` 的令牌桶。支持 `X-Forwarded-For`,7 层代理后也能按真实客户端分桶。每 5 分钟清理空闲桶,防止伪造 IP 攻击下桶数无限增长。SDK 单客户端流量低,`100 rps / 200 burst` 即足够。
 - **请求体上限**(`WithHTTPMaxBody`,默认 10 MiB):用 `http.MaxBytesReader` 包裹请求体,超限返回 413,防止 OOM。
 - **HTTP 超时**(`WithHTTPWriteTimeout` 30s、`WithHTTPIdleTimeout` 120s):防 slowloris 攻击,回收空闲 keep-alive 连接。`ReadHeaderTimeout` 固定 5s。
-- **就绪探针**(`GET /v3/console/health/readiness`、`GET /v3/admin/core/state/readiness`):ping Redis 客户端(外部或内嵌),Redis 不可达时返回 503。负载均衡器应基于此端点决定是否路由流量——无法持久化的节点不应接收写请求。Liveness(`/liveness`)不变:只要进程存活就返回 200,与依赖状态无关。
+- **就绪探针**(`GET /v3/console/health/readiness`、`GET /v3/admin/core/state/readiness`):检查 Redis 连接及身份、配置状态；不可用或损坏时返回 503。负载均衡器应基于此端点决定是否路由流量——无法持久化的节点不应接收写请求。Liveness(`/liveness`)不变:只要进程存活就返回 200,与依赖状态无关。
 - **请求访问日志**:每条请求一行,含 method、path、status、bytes、duration、remote address。默认排除 health 和 metrics 探针;`WithHTTPVerboseLog(true)` 开启全量日志。
 - **Prometheus 指标**(`GET /metrics`):标准文本格式,默认 `prometheus.yml` 的 `metrics_path: /metrics` 无需配置即可抓取。包含 Go 运行时指标(`process_*`)、push 路径计数器(`gonacos_push_total{type=config|service}`)、订阅 gauge(`gonacos_config_subscriptions`、`gonacos_service_subscriptions`)。`GET /v3/admin/ops/metrics` 提供管理员侧镜像。
 

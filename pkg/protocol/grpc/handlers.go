@@ -206,7 +206,7 @@ func RegisterConfigHandlers(d *UnaryDispatcher, config ConfigAdapter) {
 		return
 	}
 	d.Register("ConfigPublishRequest", func(ctx context.Context, req Payload) (Payload, error) {
-		result, err := config.PublishFromGRPC(req.Body.Value)
+		result, err := configForContext(config, ctx).PublishFromGRPC(req.Body.Value)
 		if err != nil {
 			return buildErrorResponse("ConfigPublishResponse", err), nil
 		}
@@ -218,14 +218,14 @@ func RegisterConfigHandlers(d *UnaryDispatcher, config ConfigAdapter) {
 		}), nil
 	})
 	d.Register("ConfigQueryRequest", func(ctx context.Context, req Payload) (Payload, error) {
-		result, err := config.QueryFromGRPC(req.Body.Value)
+		result, err := configForContext(config, ctx).QueryFromGRPC(req.Body.Value)
 		if err != nil {
 			return buildErrorResponse("ConfigQueryResponse", err), nil
 		}
 		return buildResponse("ConfigQueryResponse", result), nil
 	})
 	d.Register("ConfigRemoveRequest", func(ctx context.Context, req Payload) (Payload, error) {
-		_, err := config.RemoveFromGRPC(req.Body.Value)
+		_, err := configForContext(config, ctx).RemoveFromGRPC(req.Body.Value)
 		if err != nil {
 			return buildErrorResponse("ConfigRemoveResponse", err), nil
 		}
@@ -236,7 +236,7 @@ func RegisterConfigHandlers(d *UnaryDispatcher, config ConfigAdapter) {
 		}), nil
 	})
 	d.Register("ConfigBatchPublishRequest", func(ctx context.Context, req Payload) (Payload, error) {
-		result, err := config.BatchPublishFromGRPC(req.Body.Value)
+		result, err := configForContext(config, ctx).BatchPublishFromGRPC(req.Body.Value)
 		if err != nil {
 			return buildErrorResponse("ConfigBatchPublishResponse", err), nil
 		}
@@ -249,7 +249,7 @@ func RegisterConfigHandlers(d *UnaryDispatcher, config ConfigAdapter) {
 	})
 	d.Register("ConfigBatchListenRequest", func(ctx context.Context, req Payload) (Payload, error) {
 		connectionID := ConnectionIDFromContext(ctx)
-		result, err := config.BatchListenFromGRPC(req.Body.Value, connectionID, ClientIPFromContext(ctx))
+		result, err := configForContext(config, ctx).BatchListenFromGRPC(req.Body.Value, connectionID, ClientIPFromContext(ctx))
 		if err != nil {
 			return buildErrorResponse("ConfigChangeBatchListenResponse", err), nil
 		}
@@ -345,7 +345,17 @@ func buildResponse(typeName string, data any) Payload {
 }
 
 // buildErrorResponse constructs an error response Payload with resultCode 500.
+// responseErrorCoder lets adapters retain a specific business error code.
+type responseErrorCoder interface{ ResponseErrorCode() int }
+
 func buildErrorResponse(typeName string, err error) Payload {
+	code := 500
+	var coded responseErrorCoder
+	if errors.As(err, &coded) {
+		if value := coded.ResponseErrorCode(); value >= 400 && value <= 599 {
+			code = value
+		}
+	}
 	return Payload{
 		Metadata: Metadata{
 			Type:    typeName,
@@ -355,7 +365,7 @@ func buildErrorResponse(typeName string, err error) Payload {
 			TypeURL: "type.googleapis.com/" + typeName,
 			Value: encodeResponseData(map[string]any{
 				"resultCode": 500,
-				"errorCode":  500,
+				"errorCode":  code,
 				"success":    false,
 				"message":    err.Error(),
 			}),

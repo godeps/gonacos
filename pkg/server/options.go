@@ -22,6 +22,7 @@ type options struct {
 	RedisAddr             string
 	DataDir               string
 	SnapshotInterval      time.Duration
+	StateRefreshInterval  time.Duration
 	Root                  string
 	AuthSecret            string
 	AuthRequired          *bool
@@ -1619,4 +1620,23 @@ func grpcAddrFor(addr string) string {
 		return ":" + strconv.Itoa(p+1000)
 	}
 	return host + ":" + strconv.Itoa(p+1000)
+}
+
+// WithStateRefreshInterval sets how often a Redis-backed server checks for
+// committed config changes missed by Pub/Sub. Negative disables this loop;
+// request-time config and authorization reads still use current state.
+func WithStateRefreshInterval(interval time.Duration) Option {
+	return func(o *options) { o.StateRefreshInterval = interval }
+}
+
+func (o options) resolveStateRefreshInterval() time.Duration {
+	if o.StateRefreshInterval != 0 {
+		return o.StateRefreshInterval
+	}
+	if value := os.Getenv("GONACOS_STATE_REFRESH_INTERVAL"); value != "" {
+		if duration, err := time.ParseDuration(value); err == nil && duration != 0 {
+			return duration
+		}
+	}
+	return time.Second
 }

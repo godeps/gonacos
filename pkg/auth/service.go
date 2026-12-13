@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -104,6 +105,10 @@ type PermissionPage struct {
 
 // Service owns the in-memory auth registry and token signer.
 type Service struct {
+	// stateMu serializes this instance's backend reads, writes and installs.
+	// It is never held during password hashing or verification.
+	stateMu     stateMutex
+	state       *stateBinding
 	mu          sync.RWMutex
 	users       map[string]*User
 	roles       map[string][]string        // role -> []username
@@ -141,99 +146,151 @@ func NewServiceWithSecret(secret string) *Service {
 // BootstrapAdmin seeds the default admin user if no admin exists yet. Returns
 // ErrAdminExists if an admin user already exists.
 func (s *Service) BootstrapAdmin(password string) (User, error) {
+	return s.BootstrapAdminContext(context.Background(), password)
+}
+
+// BootstrapAdminContext is BootstrapAdmin with cancellation for persistent state operations.
+func (s *Service) BootstrapAdminContext(ctx context.Context, password string) (User, error) {
+	if err := checkAuthContext(ctx); err != nil {
+		return User{}, err
+	}
 	if password == "" {
 		password = DefaultAdminPassword
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, u := range s.users {
-		if u.GlobalAdmin {
-			return User{}, ErrAdminExists
-		}
-	}
-	if _, ok := s.users[DefaultAdminUser]; ok {
-		return User{}, ErrAdminExists
-	}
-	user, err := createUserLocked(DefaultAdminUser, password, true)
+	user, err := newUserWithPassword(DefaultAdminUser, password, true)
 	if err != nil {
 		return User{}, err
 	}
-	s.users[DefaultAdminUser] = user
-	s.roles[AdminRole] = []string{DefaultAdminUser}
-	s.userRoles[DefaultAdminUser] = map[string]bool{AdminRole: true}
+	err = s.updateState(ctx, func(current *Service) error {
+		if current.hasAdminLocked() {
+			return ErrAdminExists
+		}
+		if _, ok := current.users[DefaultAdminUser]; ok {
+			return ErrAdminExists
+		}
+		created := *user
+		current.users[DefaultAdminUser] = &created
+		current.roles[AdminRole] = append(current.roles[AdminRole], DefaultAdminUser)
+		current.userRoles[DefaultAdminUser] = map[string]bool{AdminRole: true}
+		return nil
+	})
+	if err != nil {
+		return User{}, err
+	}
 	return *user, nil
 }
 
 // CreateUser registers a new non-admin user. Returns ErrUserExists if the
 // username is taken.
 func (s *Service) CreateUser(username, password string) (User, error) {
+	return s.CreateUserContext(context.Background(), username, password)
+}
+
+// CreateUserContext is CreateUser with cancellation for persistent state operations.
+func (s *Service) CreateUserContext(ctx context.Context, username, password string) (User, error) {
+	if err := checkAuthContext(ctx); err != nil {
+		return User{}, err
+	}
 	if err := validateCredentials(username, password); err != nil {
 		return User{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.users[username]; ok {
-		return User{}, ErrUserExists
-	}
-	user, err := createUserLocked(username, password, false)
+	// Compute one hash, outside the transaction. A CAS retry must reuse it.
+	user, err := newUserWithPassword(username, password, false)
 	if err != nil {
 		return User{}, err
 	}
-	s.users[username] = user
-	s.userRoles[username] = map[string]bool{}
+	err = s.updateState(ctx, func(current *Service) error {
+		if _, ok := current.users[username]; ok {
+			return ErrUserExists
+		}
+		created := *user
+		current.users[username] = &created
+		current.userRoles[username] = map[string]bool{}
+		return nil
+	})
+	if err != nil {
+		return User{}, err
+	}
 	return *user, nil
 }
 
 // DeleteUser removes a user and revokes all role bindings and tokens.
 func (s *Service) DeleteUser(username string) error {
+	return s.DeleteUserContext(context.Background(), username)
+}
+
+// DeleteUserContext is DeleteUser with cancellation for persistent state operations.
+func (s *Service) DeleteUserContext(ctx context.Context, username string) error {
 	if username = strings.TrimSpace(username); username == "" {
 		return ErrMissingUsername
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.users[username]; !ok {
-		return ErrUserNotFound
-	}
-	delete(s.users, username)
-	for role, members := range s.roles {
-		filtered := members[:0]
-		for _, name := range members {
-			if name != username {
-				filtered = append(filtered, name)
-			}
+	err := s.updateState(ctx, func(current *Service) error {
+		if _, ok := current.users[username]; !ok {
+			return ErrUserNotFound
 		}
-		s.roles[role] = filtered
+		delete(current.users, username)
+		for role, members := range current.roles {
+			filtered := members[:0]
+			for _, name := range members {
+				if name != username {
+					filtered = append(filtered, name)
+				}
+			}
+			current.roles[role] = filtered
+		}
+		delete(current.userRoles, username)
+		return nil
+	})
+	if err == nil {
+		s.tokens.revokeUser(username)
 	}
-	delete(s.userRoles, username)
-	s.tokens.revokeUser(username)
-	return nil
+	return err
 }
 
 // UpdateUser changes the user's password. Tokens issued for the user are
 // revoked so the user must re-authenticate.
 func (s *Service) UpdateUser(username, newPassword string) error {
-	if err := validateCredentials(username, newPassword); err != nil {
+	return s.UpdateUserContext(context.Background(), username, newPassword)
+}
+
+// UpdateUserContext is UpdateUser with cancellation for persistent state operations.
+func (s *Service) UpdateUserContext(ctx context.Context, username, newPassword string) error {
+	if err := checkAuthContext(ctx); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	user, ok := s.users[username]
-	if !ok {
-		return ErrUserNotFound
+	if err := validateCredentials(username, newPassword); err != nil {
+		return err
 	}
 	salt, hash, err := hashPassword(newPassword)
 	if err != nil {
 		return err
 	}
-	user.Salt = salt
-	user.Password = hash
-	s.tokens.revokeUser(username)
-	return nil
+	err = s.updateState(ctx, func(current *Service) error {
+		user, ok := current.users[username]
+		if !ok {
+			return ErrUserNotFound
+		}
+		user.Salt = salt
+		user.Password = hash
+		return nil
+	})
+	if err == nil {
+		s.tokens.revokeUser(username)
+	}
+	return err
 }
 
 // ListUsers returns a paginated user list. The search flag toggles blur vs
 // exact matching against the username substring.
 func (s *Service) ListUsers(pageNo, pageSize int, username, search string) (UserPage, error) {
+	return s.ListUsersContext(context.Background(), pageNo, pageSize, username, search)
+}
+
+// ListUsersContext is ListUsers with cancellation for persistent state operations.
+func (s *Service) ListUsersContext(ctx context.Context, pageNo, pageSize int, username, search string) (UserPage, error) {
+	if err := s.RefreshState(ctx); err != nil {
+		return UserPage{}, err
+	}
 	if pageNo <= 0 {
 		pageNo = 1
 	}
@@ -283,6 +340,14 @@ func (s *Service) ListUsers(pageNo, pageSize int, username, search string) (User
 
 // SearchUsers returns usernames matching the substring.
 func (s *Service) SearchUsers(prefix string) ([]string, error) {
+	return s.SearchUsersContext(context.Background(), prefix)
+}
+
+// SearchUsersContext is SearchUsers with cancellation for persistent state operations.
+func (s *Service) SearchUsersContext(ctx context.Context, prefix string) ([]string, error) {
+	if err := s.RefreshState(ctx); err != nil {
+		return nil, err
+	}
 	prefix = strings.ToLower(strings.TrimSpace(prefix))
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -298,67 +363,85 @@ func (s *Service) SearchUsers(prefix string) ([]string, error) {
 
 // CreateRole binds a role to a user. The role is created if it does not exist.
 func (s *Service) CreateRole(role, username string) error {
+	return s.CreateRoleContext(context.Background(), role, username)
+}
+
+// CreateRoleContext is CreateRole with cancellation for persistent state operations.
+func (s *Service) CreateRoleContext(ctx context.Context, role, username string) error {
 	if role = strings.TrimSpace(role); role == "" {
 		return ErrMissingRole
 	}
 	if username = strings.TrimSpace(username); username == "" {
 		return ErrMissingUsername
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.users[username]; !ok {
-		return ErrUserNotFound
-	}
-	if s.userRoles[username] == nil {
-		s.userRoles[username] = map[string]bool{}
-	}
-	if s.userRoles[username][role] {
-		return ErrRoleExists
-	}
-	s.userRoles[username][role] = true
-	s.roles[role] = append(s.roles[role], username)
-	return nil
+	return s.updateState(ctx, func(current *Service) error {
+		if _, ok := current.users[username]; !ok {
+			return ErrUserNotFound
+		}
+		if current.userRoles[username] == nil {
+			current.userRoles[username] = map[string]bool{}
+		}
+		if current.userRoles[username][role] {
+			return ErrRoleExists
+		}
+		current.userRoles[username][role] = true
+		current.roles[role] = append(current.roles[role], username)
+		return nil
+	})
 }
 
 // DeleteRole removes a role binding. If username is empty the entire role is
 // removed.
 func (s *Service) DeleteRole(role, username string) error {
+	return s.DeleteRoleContext(context.Background(), role, username)
+}
+
+// DeleteRoleContext is DeleteRole with cancellation for persistent state operations.
+func (s *Service) DeleteRoleContext(ctx context.Context, role, username string) error {
 	if role = strings.TrimSpace(role); role == "" {
 		return ErrMissingRole
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	members, ok := s.roles[role]
-	if !ok {
-		return ErrRoleNotFound
-	}
-	if username == "" {
-		delete(s.roles, role)
+	return s.updateState(ctx, func(current *Service) error {
+		members, ok := current.roles[role]
+		if !ok {
+			return ErrRoleNotFound
+		}
+		if username == "" {
+			delete(current.roles, role)
+			for _, name := range members {
+				delete(current.userRoles[name], role)
+			}
+			return nil
+		}
+		if _, ok := current.userRoles[username]; !ok || !current.userRoles[username][role] {
+			return ErrRoleNotFound
+		}
+		delete(current.userRoles[username], role)
+		filtered := members[:0]
 		for _, name := range members {
-			delete(s.userRoles[name], role)
+			if name != username {
+				filtered = append(filtered, name)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(current.roles, role)
+		} else {
+			current.roles[role] = filtered
 		}
 		return nil
-	}
-	if _, ok := s.userRoles[username]; !ok || !s.userRoles[username][role] {
-		return ErrRoleNotFound
-	}
-	delete(s.userRoles[username], role)
-	filtered := members[:0]
-	for _, name := range members {
-		if name != username {
-			filtered = append(filtered, name)
-		}
-	}
-	if len(filtered) == 0 {
-		delete(s.roles, role)
-	} else {
-		s.roles[role] = filtered
-	}
-	return nil
+	})
 }
 
 // ListRoles returns a paginated role list filtered by username and/or role.
 func (s *Service) ListRoles(pageNo, pageSize int, username, role, search string) (RolePage, error) {
+	return s.ListRolesContext(context.Background(), pageNo, pageSize, username, role, search)
+}
+
+// ListRolesContext is ListRoles with cancellation for persistent state operations.
+func (s *Service) ListRolesContext(ctx context.Context, pageNo, pageSize int, username, role, search string) (RolePage, error) {
+	if err := s.RefreshState(ctx); err != nil {
+		return RolePage{}, err
+	}
 	if pageNo <= 0 {
 		pageNo = 1
 	}
@@ -413,6 +496,14 @@ func (s *Service) ListRoles(pageNo, pageSize int, username, role, search string)
 
 // SearchRoles returns role names matching the substring.
 func (s *Service) SearchRoles(prefix string) ([]string, error) {
+	return s.SearchRolesContext(context.Background(), prefix)
+}
+
+// SearchRolesContext is SearchRoles with cancellation for persistent state operations.
+func (s *Service) SearchRolesContext(ctx context.Context, prefix string) ([]string, error) {
+	if err := s.RefreshState(ctx); err != nil {
+		return nil, err
+	}
 	prefix = strings.ToLower(strings.TrimSpace(prefix))
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -428,42 +519,60 @@ func (s *Service) SearchRoles(prefix string) ([]string, error) {
 
 // CreatePermission binds a permission to a role.
 func (s *Service) CreatePermission(role, resource, action string) error {
+	return s.CreatePermissionContext(context.Background(), role, resource, action)
+}
+
+// CreatePermissionContext is CreatePermission with cancellation for persistent state operations.
+func (s *Service) CreatePermissionContext(ctx context.Context, role, resource, action string) error {
 	if err := validatePermission(role, resource, action); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.roles[role]; !ok {
-		return ErrRoleNotFound
-	}
-	for _, p := range s.permissions[role] {
-		if p.Resource == resource && p.Action == action {
-			return ErrPermissionExists
+	return s.updateState(ctx, func(current *Service) error {
+		if _, ok := current.roles[role]; !ok {
+			return ErrRoleNotFound
 		}
-	}
-	s.permissions[role] = append(s.permissions[role], Permission{Role: role, Resource: resource, Action: action})
-	return nil
+		for _, p := range current.permissions[role] {
+			if p.Resource == resource && p.Action == action {
+				return ErrPermissionExists
+			}
+		}
+		current.permissions[role] = append(current.permissions[role], Permission{Role: role, Resource: resource, Action: action})
+		return nil
+	})
 }
 
 // DeletePermission removes a permission from a role.
 func (s *Service) DeletePermission(role, resource, action string) error {
+	return s.DeletePermissionContext(context.Background(), role, resource, action)
+}
+
+// DeletePermissionContext is DeletePermission with cancellation for persistent state operations.
+func (s *Service) DeletePermissionContext(ctx context.Context, role, resource, action string) error {
 	if err := validatePermission(role, resource, action); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	perms := s.permissions[role]
-	for i, p := range perms {
-		if p.Resource == resource && p.Action == action {
-			s.permissions[role] = append(perms[:i], perms[i+1:]...)
-			return nil
+	return s.updateState(ctx, func(current *Service) error {
+		perms := current.permissions[role]
+		for i, p := range perms {
+			if p.Resource == resource && p.Action == action {
+				current.permissions[role] = append(perms[:i], perms[i+1:]...)
+				return nil
+			}
 		}
-	}
-	return ErrPermissionNotFound
+		return ErrPermissionNotFound
+	})
 }
 
 // ListPermissions returns a paginated permission list filtered by role.
 func (s *Service) ListPermissions(pageNo, pageSize int, role, search string) (PermissionPage, error) {
+	return s.ListPermissionsContext(context.Background(), pageNo, pageSize, role, search)
+}
+
+// ListPermissionsContext is ListPermissions with cancellation for persistent state operations.
+func (s *Service) ListPermissionsContext(ctx context.Context, pageNo, pageSize int, role, search string) (PermissionPage, error) {
+	if err := s.RefreshState(ctx); err != nil {
+		return PermissionPage{}, err
+	}
 	if pageNo <= 0 {
 		pageNo = 1
 	}
@@ -516,6 +625,14 @@ func (s *Service) ListPermissions(pageNo, pageSize int, role, search string) (Pe
 
 // HasPermission reports whether a permission is already bound to a role.
 func (s *Service) HasPermission(role, resource, action string) (bool, error) {
+	return s.HasPermissionContext(context.Background(), role, resource, action)
+}
+
+// HasPermissionContext is HasPermission with cancellation for persistent state operations.
+func (s *Service) HasPermissionContext(ctx context.Context, role, resource, action string) (bool, error) {
+	if err := s.RefreshState(ctx); err != nil {
+		return false, err
+	}
 	if err := validatePermission(role, resource, action); err != nil {
 		return false, err
 	}
@@ -531,43 +648,79 @@ func (s *Service) HasPermission(role, resource, action string) (bool, error) {
 
 // Login authenticates a user and returns an access token with metadata.
 func (s *Service) Login(username, password string) (LoginResult, error) {
+	return s.LoginContext(context.Background(), username, password)
+}
+
+// LoginContext verifies a current credential and persists any legacy-hash
+// migration before issuing a token. Password work does not hold the state lock.
+func (s *Service) LoginContext(ctx context.Context, username, password string) (LoginResult, error) {
 	if err := validateCredentials(username, password); err != nil {
 		return LoginResult{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	user, ok := s.users[username]
-	if !ok || !user.Enabled {
-		return LoginResult{}, ErrInvalidCredentials
-	}
-	if !verifyPassword(password, user.Salt, user.Password) {
-		return LoginResult{}, ErrInvalidCredentials
-	}
-	// Transparently migrate legacy SHA-256 hashes to bcrypt on successful
-	// login. This upgrades security without requiring a password reset:
-	// the user types their password, we verify against the legacy hash,
-	// and if it matches we re-hash with bcrypt and persist the upgrade.
-	// A failed migration (rare — bcrypt only fails on empty/overlong
-	// input) does not block the login; the next login retries.
-	if isLegacyHash(user.Password) {
-		if newSalt, newHash, err := hashPassword(password); err == nil {
-			user.Salt = newSalt
-			user.Password = newHash
-			s.users[username] = user
+	var migratedSalt, migratedHash string
+	var migrationPrepared bool
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := s.RefreshState(ctx); err != nil {
+			return LoginResult{}, err
 		}
+		s.mu.RLock()
+		user, ok := s.users[username]
+		var verified User
+		if ok {
+			verified = *user
+		}
+		s.mu.RUnlock()
+		if !ok || !verified.Enabled || !verifyPassword(password, verified.Salt, verified.Password) {
+			return LoginResult{}, ErrInvalidCredentials
+		}
+		verifiedVersion := userCredentialVersion(&verified)
+		expectedVersion := verifiedVersion
+		if isLegacyHash(verified.Password) {
+			if !migrationPrepared {
+				// A legacy password may exceed bcrypt's supported length.
+				// Preserve the existing non-migrating login in that case.
+				migratedSalt, migratedHash, _ = hashPassword(password)
+				migrationPrepared = true
+			}
+			if migratedHash != "" {
+				err := s.updateState(ctx, func(current *Service) error {
+					user, ok := current.users[username]
+					if !ok || !user.Enabled || !sameCredentialVersion(user, verifiedVersion) {
+						return errCredentialChanged
+					}
+					user.Salt, user.Password = migratedSalt, migratedHash
+					return nil
+				})
+				if errors.Is(err, errCredentialChanged) {
+					continue // Recheck the supplied password against the new credential.
+				}
+				if err != nil {
+					return LoginResult{}, err
+				}
+				expectedVersion = userCredentialVersion(&User{Salt: migratedSalt, Password: migratedHash})
+			}
+		}
+		// A password or role may have changed while bcrypt was running, or
+		// after a successful migration. Never issue from the earlier copy.
+		if err := s.RefreshState(ctx); err != nil {
+			return LoginResult{}, err
+		}
+		s.mu.RLock()
+		user, ok = s.users[username]
+		if !ok || !user.Enabled || !sameCredentialVersion(user, expectedVersion) {
+			s.mu.RUnlock()
+			continue
+		}
+		roles := s.userRoles[username]
+		globalAdmin := user.GlobalAdmin || roles[AdminRole]
+		token, err := s.tokens.issue(username, globalAdmin, roles, DefaultTokenTTL, expectedVersion)
+		s.mu.RUnlock()
+		if err != nil {
+			return LoginResult{}, err
+		}
+		return LoginResult{AccessToken: token, TokenTTL: DefaultTokenTTL, GlobalAdmin: globalAdmin, Username: username}, nil
 	}
-	roles := s.userRoles[username]
-	globalAdmin := user.GlobalAdmin || roles[AdminRole]
-	token, err := s.tokens.issue(username, globalAdmin, roles, DefaultTokenTTL, userCredentialVersion(user))
-	if err != nil {
-		return LoginResult{}, err
-	}
-	return LoginResult{
-		AccessToken: token,
-		TokenTTL:    DefaultTokenTTL,
-		GlobalAdmin: globalAdmin,
-		Username:    username,
-	}, nil
+	return LoginResult{}, ErrInvalidCredentials
 }
 
 // LoginResult is the Nacos-compatible login response.
@@ -580,8 +733,17 @@ type LoginResult struct {
 
 // VerifyToken validates a token string and returns the claims.
 func (s *Service) VerifyToken(token string) (Claims, error) {
+	return s.VerifyTokenContext(context.Background(), token)
+}
+
+// VerifyTokenContext also checks the latest stored identity. A backend error
+// rejects the request even when a previous local copy would accept the token.
+func (s *Service) VerifyTokenContext(ctx context.Context, token string) (Claims, error) {
 	claims, err := s.tokens.verify(token)
 	if err != nil {
+		return Claims{}, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
 		return Claims{}, err
 	}
 	s.mu.RLock()
@@ -590,15 +752,9 @@ func (s *Service) VerifyToken(token string) (Claims, error) {
 	if !ok || !user.Enabled {
 		return Claims{}, ErrInvalidToken
 	}
-	// The password hash is persisted, unlike the in-process revocation
-	// counter. Binding tokens to its fingerprint keeps password changes and
-	// delete/recreate revocations effective after restart with a shared key.
-	// Legacy tokens without this binding must authenticate again.
-	if subtle.ConstantTimeCompare([]byte(claims.CredentialVersion), []byte(userCredentialVersion(user))) != 1 {
+	if !sameCredentialVersion(user, claims.CredentialVersion) {
 		return Claims{}, ErrExpiredToken
 	}
-	// Membership can change during a token's lifetime. Never authorize
-	// using the roles or administrator flag captured at login time.
 	claims.Roles = make(map[string]bool, len(s.userRoles[claims.Username]))
 	for role, bound := range s.userRoles[claims.Username] {
 		claims.Roles[role] = bound
@@ -611,16 +767,34 @@ func userCredentialVersion(user *User) string {
 	return sha256Hex(user.Salt + "\x00" + user.Password)
 }
 
+func sameCredentialVersion(user *User, version string) bool {
+	return subtle.ConstantTimeCompare([]byte(version), []byte(userCredentialVersion(user))) == 1
+}
+
+var errCredentialChanged = errors.New("credential changed during login")
+
 // Authorize checks whether the given claims may perform action on resource.
 // Admin users bypass the check. Resource format:
 //   - "{namespaceId}:{group}:{signType}/{resourceName}" for config/naming
 //   - "console/users", "console/roles", "console/permissions" for console auth
 func (s *Service) Authorize(claims Claims, resource, action string) error {
+	return s.AuthorizeContext(context.Background(), claims, resource, action)
+}
+
+// AuthorizeContext rechecks both the credential and permission. A password
+// change between VerifyToken and Authorize therefore invalidates old claims.
+func (s *Service) AuthorizeContext(ctx context.Context, claims Claims, resource, action string) error {
+	if err := s.RefreshState(ctx); err != nil {
+		return err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	user, ok := s.users[claims.Username]
 	if !ok || !user.Enabled {
 		return ErrAccessDenied
+	}
+	if !sameCredentialVersion(user, claims.CredentialVersion) {
+		return ErrExpiredToken
 	}
 	roles := s.userRoles[claims.Username]
 	if user.GlobalAdmin || roles[AdminRole] {
@@ -648,8 +822,21 @@ func (s *Service) Authorize(claims Claims, resource, action string) error {
 // HasAdmin reports whether an administrator has already been initialized.
 // It is used after snapshot restore to avoid replacing an existing password.
 func (s *Service) HasAdmin() bool {
+	ok, _ := s.HasAdminChecked(context.Background())
+	return ok
+}
+
+// HasAdminChecked distinguishes missing administrators from unavailable state.
+func (s *Service) HasAdminChecked(ctx context.Context) (bool, error) {
+	if err := s.RefreshState(ctx); err != nil {
+		return false, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.hasAdminLocked(), nil
+}
+
+func (s *Service) hasAdminLocked() bool {
 	for username, user := range s.users {
 		if user.GlobalAdmin || s.userRoles[username][AdminRole] {
 			return true
@@ -660,14 +847,31 @@ func (s *Service) HasAdmin() bool {
 
 // HasGlobalAdmin returns whether the user holds the ROLE_ADMIN binding.
 func (s *Service) HasGlobalAdmin(username string) bool {
+	ok, _ := s.HasGlobalAdminChecked(context.Background(), username)
+	return ok
+}
+
+// HasGlobalAdminChecked reads the latest role binding and reports store errors.
+func (s *Service) HasGlobalAdminChecked(ctx context.Context, username string) (bool, error) {
+	if err := s.RefreshState(ctx); err != nil {
+		return false, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	roles := s.userRoles[username]
-	return roles[AdminRole]
+	return s.userRoles[username][AdminRole], nil
 }
 
 // GetRoles returns all roles bound to a user.
 func (s *Service) GetRoles(username string) []string {
+	roles, _ := s.GetRolesChecked(context.Background(), username)
+	return roles
+}
+
+// GetRolesChecked reads the latest memberships and reports store errors.
+func (s *Service) GetRolesChecked(ctx context.Context, username string) ([]string, error) {
+	if err := s.RefreshState(ctx); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	roles := s.userRoles[username]
@@ -676,7 +880,7 @@ func (s *Service) GetRoles(username string) []string {
 		out = append(out, role)
 	}
 	sort.Strings(out)
-	return out
+	return out, nil
 }
 
 func validateCredentials(username, password string) error {
@@ -714,7 +918,7 @@ func validatePermission(role, resource, action string) error {
 	return nil
 }
 
-func createUserLocked(username, password string, globalAdmin bool) (*User, error) {
+func newUserWithPassword(username, password string, globalAdmin bool) (*User, error) {
 	salt, hash, err := hashPassword(password)
 	if err != nil {
 		return nil, err

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sync/atomic"
@@ -255,6 +256,10 @@ type configGRPCAdapter struct {
 }
 
 func (c configGRPCAdapter) PublishFromGRPC(body []byte) (any, error) {
+	return c.PublishFromGRPCContext(context.Background(), body)
+}
+
+func (c configGRPCAdapter) PublishFromGRPCContext(ctx context.Context, body []byte) (any, error) {
 	var req sdkConfigRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, fmt.Errorf("invalid config publish request: %w", err)
@@ -262,7 +267,7 @@ func (c configGRPCAdapter) PublishFromGRPC(body []byte) (any, error) {
 	if c.service == nil {
 		return nil, errConfigBridgeNotReady
 	}
-	err := c.service.Publish(configsvc.PublishRequest{
+	err := c.service.PublishContext(ctx, configsvc.PublishRequest{
 		NamespaceID: req.Tenant,
 		GroupName:   req.Group,
 		DataID:      req.DataID,
@@ -272,12 +277,16 @@ func (c configGRPCAdapter) PublishFromGRPC(body []byte) (any, error) {
 		SrcUser:     req.SrcUser,
 	})
 	if err != nil {
-		return nil, err
+		return nil, safeStateRPCError(err)
 	}
 	return map[string]any{"published": true}, nil
 }
 
 func (c configGRPCAdapter) QueryFromGRPC(body []byte) (any, error) {
+	return c.QueryFromGRPCContext(context.Background(), body)
+}
+
+func (c configGRPCAdapter) QueryFromGRPCContext(ctx context.Context, body []byte) (any, error) {
 	var req sdkConfigRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, fmt.Errorf("invalid config query request: %w", err)
@@ -285,8 +294,11 @@ func (c configGRPCAdapter) QueryFromGRPC(body []byte) (any, error) {
 	if c.service == nil {
 		return nil, errConfigBridgeNotReady
 	}
-	item, err := c.service.Get(req.Tenant, req.Group, req.DataID)
+	item, err := c.service.GetContext(ctx, req.Tenant, req.Group, req.DataID)
 	if err != nil {
+		if isStateFailure(err) {
+			return nil, safeStateRPCError(err)
+		}
 		// SDK expects a specific response shape for not-found: success=false
 		// with a particular error code rather than a 500.
 		return map[string]any{
@@ -312,6 +324,10 @@ func (c configGRPCAdapter) QueryFromGRPC(body []byte) (any, error) {
 }
 
 func (c configGRPCAdapter) RemoveFromGRPC(body []byte) (any, error) {
+	return c.RemoveFromGRPCContext(context.Background(), body)
+}
+
+func (c configGRPCAdapter) RemoveFromGRPCContext(ctx context.Context, body []byte) (any, error) {
 	var req sdkConfigRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, fmt.Errorf("invalid config remove request: %w", err)
@@ -319,15 +335,18 @@ func (c configGRPCAdapter) RemoveFromGRPC(body []byte) (any, error) {
 	if c.service == nil {
 		return nil, errConfigBridgeNotReady
 	}
-	if err := c.service.Delete(req.Tenant, req.Group, req.DataID); err != nil {
-		return nil, err
+	if err := c.service.DeleteContext(ctx, req.Tenant, req.Group, req.DataID); err != nil {
+		return nil, safeStateRPCError(err)
 	}
 	return map[string]any{"removed": true}, nil
 }
 
 func (c configGRPCAdapter) BatchPublishFromGRPC(body []byte) (any, error) {
-	// The batch publish request wraps an array of configs. We parse and
-	// publish each individually.
+	return c.BatchPublishFromGRPCContext(context.Background(), body)
+}
+
+func (c configGRPCAdapter) BatchPublishFromGRPCContext(ctx context.Context, body []byte) (any, error) {
+	// Commit the full batch once, so a rejected item cannot leave a partial write.
 	var raw struct {
 		Group  string `json:"group"`
 		DataID string `json:"dataId"`
@@ -342,22 +361,31 @@ func (c configGRPCAdapter) BatchPublishFromGRPC(body []byte) (any, error) {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("invalid batch config request: %w", err)
 	}
+	if c.service == nil {
+		return nil, errConfigBridgeNotReady
+	}
+	requests := make([]configsvc.PublishRequest, 0, len(raw.Items))
 	for _, item := range raw.Items {
-		req := sdkConfigRequest{
-			Group:   item.Group,
-			DataID:  item.DataID,
-			Tenant:  raw.Tenant,
-			Content: item.Content,
-			Type:    item.Type,
+		group := item.Group
+		if group == "" {
+			group = raw.Group
 		}
-		if _, err := c.PublishFromGRPC(marshalSDKConfigRequest(req)); err != nil {
-			return nil, err
-		}
+		requests = append(requests, configsvc.PublishRequest{
+			GroupName: group, DataID: item.DataID, NamespaceID: raw.Tenant,
+			Content: item.Content, Type: item.Type,
+		})
+	}
+	if err := c.service.PublishBatchContext(ctx, requests); err != nil {
+		return nil, safeStateRPCError(err)
 	}
 	return map[string]any{"published": len(raw.Items)}, nil
 }
 
 func (c configGRPCAdapter) BatchListenFromGRPC(body []byte, connectionID, clientIP string) (any, error) {
+	return c.BatchListenFromGRPCContext(context.Background(), body, connectionID, clientIP)
+}
+
+func (c configGRPCAdapter) BatchListenFromGRPCContext(ctx context.Context, body []byte, connectionID, clientIP string) (any, error) {
 	if c.service == nil {
 		return nil, errConfigBridgeNotReady
 	}
@@ -383,11 +411,19 @@ func (c configGRPCAdapter) BatchListenFromGRPC(body []byte, connectionID, client
 			DataID: ctx.DataID,
 			Tenant: ctx.Tenant,
 		})
+	}
+	changed, err := c.service.BatchListenStrictContext(ctx, clientIP, contexts)
+	if err != nil {
+		return nil, safeStateRPCError(err)
+	}
+	for _, scope := range req.ConfigListenContexts {
 		if c.push != nil && connectionID != "" {
-			c.push.TrackConfigSubscription(connectionID, ctx.Tenant, ctx.Group, ctx.DataID, req.Listen)
+			c.push.TrackConfigSubscription(connectionID, scope.Tenant, scope.Group, scope.DataID, req.Listen)
+		}
+		if !req.Listen {
+			c.service.RemoveListener(clientIP, scope.Tenant, scope.Group, scope.DataID)
 		}
 	}
-	changed := c.service.BatchListen(clientIP, contexts)
 	out := make([]map[string]string, 0, len(changed))
 	for _, cfg := range changed {
 		scope := sdkScopes[configKey(cfg.Namespace, cfg.Group, cfg.DataID)]

@@ -1,9 +1,11 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -12,7 +14,8 @@ import (
 
 // Snapshotter captures a service's in-memory state as JSON-serializable data
 // and restores it from the same shape. Services implement this so the backup
-// coordinator can produce a unified point-in-time dump.
+// coordinator can produce one envelope containing each service snapshot.
+// Different services are not sampled in a shared transaction.
 type Snapshotter interface {
 	// SnapshotKey returns the top-level key under which the service's state
 	// is stored in the backup envelope (e.g. "namespace", "config").
@@ -23,6 +26,17 @@ type Snapshotter interface {
 	// Implementations must clear existing state before loading.
 	Restore(data any) error
 }
+
+// SnapshotValidator checks restore data without changing live state.
+type SnapshotValidator interface{ ValidateSnapshot(any) error }
+
+type contextSnapshotter interface {
+	SnapshotContext(context.Context) (any, error)
+}
+type contextRestorer interface {
+	RestoreContext(context.Context, any) error
+}
+type stateRefresher interface{ RefreshState(context.Context) error }
 
 // Envelope is the top-level backup structure written to disk or returned by
 // the backup HTTP endpoint. It carries a version, timestamp, and per-service
@@ -65,10 +79,16 @@ func (c *Coordinator) Register(s Snapshotter) {
 	c.services[s.SnapshotKey()] = s
 }
 
-// Snapshot produces a backup envelope. Errors from individual services are
-// collected; the envelope still contains successful entries. Returns an error
-// only if no service could be snapshotted.
+// Snapshot produces a complete backup. A failed service prevents a partial
+// envelope from being mistaken for a successful backup.
 func (c *Coordinator) Snapshot() (*Envelope, error) {
+	return c.SnapshotContext(context.Background())
+}
+
+func (c *Coordinator) SnapshotContext(ctx context.Context) (*Envelope, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
 	keys := make([]string, 0, len(c.services))
 	for k := range c.services {
@@ -82,20 +102,32 @@ func (c *Coordinator) Snapshot() (*Envelope, error) {
 		CreatedAt: time.Now().UTC(),
 		Services:  make(map[string]any, len(keys)),
 	}
-	var errs []string
+	var errs []error
 	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		c.mu.Lock()
 		s := c.services[k]
 		c.mu.Unlock()
-		data, err := s.Snapshot()
+		var data any
+		var err error
+		if contextual, ok := s.(contextSnapshotter); ok {
+			data, err = contextual.SnapshotContext(ctx)
+		} else {
+			data, err = s.Snapshot()
+		}
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", k, err))
+			errs = append(errs, fmt.Errorf("%s: %w", k, err))
 			continue
 		}
 		env.Services[k] = data
 	}
-	if len(env.Services) == 0 && len(errs) > 0 {
-		return nil, fmt.Errorf("snapshot failed for all services: %v", errs)
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("snapshot failed: %w", errors.Join(errs...))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	// Normalize Services to JSON-native form (maps with sorted keys instead
 	// of Go structs with declaration-order fields) before computing the
@@ -116,6 +148,9 @@ func (c *Coordinator) Snapshot() (*Envelope, error) {
 		return nil, fmt.Errorf("compute checksum: %w", err)
 	}
 	env.Checksum = checksum
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return env, nil
 }
 
@@ -129,6 +164,16 @@ func (c *Coordinator) Snapshot() (*Envelope, error) {
 // the operator can then fall back to a prior snapshot.N.json backup. Empty
 // Checksum (legacy snapshots) skips verification for backward compatibility.
 func (c *Coordinator) Restore(env *Envelope) error {
+	return c.RestoreContext(context.Background(), env)
+}
+
+// RestoreContext validates every registered service before changing any of
+// them, then stops at the first commit failure. Individual durable services
+// commit atomically; the entire multi-service restore is not one transaction.
+func (c *Coordinator) RestoreContext(ctx context.Context, env *Envelope) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if env == nil {
 		return fmt.Errorf("nil envelope")
 	}
@@ -155,18 +200,50 @@ func (c *Coordinator) Restore(env *Envelope) error {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var errs []string
 	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		s, ok := c.services[k]
 		if !ok {
 			continue
 		}
-		if err := s.Restore(env.Services[k]); err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", k, err))
+		if validator, ok := s.(SnapshotValidator); ok {
+			if err := validator.ValidateSnapshot(env.Services[k]); err != nil {
+				return fmt.Errorf("validate restore %s: %w", k, err)
+			}
 		}
 	}
-	if len(errs) > 0 {
-		return fmt.Errorf("restore errors: %v", errs)
+	// Detect an unavailable authoritative store before replacing unrelated
+	// in-memory services. A failure during a later commit still returns an
+	// error; callers must inspect state before retrying the full restore.
+	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if refresher, ok := c.services[k].(stateRefresher); ok {
+			if err := refresher.RefreshState(ctx); err != nil {
+				return fmt.Errorf("prepare restore %s: %w", k, err)
+			}
+		}
+	}
+	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s, ok := c.services[k]
+		if !ok {
+			continue
+		}
+		var err error
+		if contextual, ok := s.(contextRestorer); ok {
+			err = contextual.RestoreContext(ctx, env.Services[k])
+		} else {
+			err = s.Restore(env.Services[k])
+		}
+		if err != nil {
+			return fmt.Errorf("restore %s: %w", k, err)
+		}
 	}
 	return nil
 }

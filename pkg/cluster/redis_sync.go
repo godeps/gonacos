@@ -9,10 +9,13 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
+	"github.com/godeps/gonacos/pkg/store"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -45,12 +48,14 @@ type RedisSync struct {
 	mu          sync.Mutex
 	stopCh      chan struct{}
 	stopped     bool
+	started     bool
+	pubsub      *redis.PubSub
 }
 
 // NewRedisSync creates a sync layer connected to the given Redis address.
 // The created RedisSync owns the client and closes it on Stop.
 func NewRedisSync(addr, nodeID string) (*RedisSync, error) {
-	client := redis.NewClient(&redis.Options{Addr: addr})
+	client := redis.NewClient(&redis.Options{Addr: addr, ContextTimeoutEnabled: true, MaxRetries: -1})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := client.Ping(ctx).Err(); err != nil {
@@ -95,44 +100,82 @@ func (r *RedisSync) RegisterHandler(h SyncHandler) {
 
 // RegisterMember stores this node's member info in Redis with a TTL.
 func (r *RedisSync) RegisterMember(m Member) error {
-	r.member = m
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.registerMemberLocked(ctx, m)
+}
+
+func (r *RedisSync) registerMemberLocked(ctx context.Context, m Member) error {
+	if r.stopped {
+		return errors.New("redis sync is stopped")
+	}
 	if m.ID == "" {
 		m.ID = r.nodeID
 	}
-	data, err := json.Marshal(m)
+	m.UpdatedAt = time.Now()
+	stored := cloneMember(&m)
+	// Whether a node is self depends on the reader, not on the writer of
+	// this shared record.
+	stored.IsSelf = false
+	data, err := json.Marshal(stored)
 	if err != nil {
 		return fmt.Errorf("marshal member: %w", err)
 	}
-	ctx := context.Background()
 	key := memberKeyPrefix + m.ID
 	pipe := r.client.TxPipeline()
 	pipe.Set(ctx, key, data, memberTTL)
 	pipe.SAdd(ctx, memberSetKey, m.ID)
-	_, err = pipe.Exec(ctx)
-	return err
+	if _, err := pipe.Exec(ctx); err != nil {
+		return err
+	}
+	r.member = *cloneMember(&m)
+	return nil
 }
 
-// ListMembers returns all members currently registered in Redis.
+// ListMembers returns current Redis membership for legacy callers.
 func (r *RedisSync) ListMembers() ([]Member, error) {
-	ctx := context.Background()
-	ids, err := r.client.SMembers(ctx, memberSetKey).Result()
+	members, err := r.ListMembersContext(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	members := make([]Member, 0, len(ids))
+	out := make([]Member, 0, len(members))
+	for _, member := range members {
+		out = append(out, *member)
+	}
+	return out, nil
+}
+
+// ListMembersContext reports all active records. A failed read is not reported
+// as a successful partial list, and expired member records are omitted.
+func (r *RedisSync) ListMembersContext(ctx context.Context) ([]*Member, error) {
+	if ctx == nil {
+		return nil, memberReadFailure(errors.New("context is required"))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, memberReadFailure(err)
+	}
+	ids, err := r.client.SMembers(ctx, memberSetKey).Result()
+	if err != nil {
+		return nil, memberReadFailure(err)
+	}
+	sort.Strings(ids)
+	members := make([]*Member, 0, len(ids))
 	for _, id := range ids {
 		data, err := r.client.Get(ctx, memberKeyPrefix+id).Bytes()
-		if err == redis.Nil {
-			continue // TTL expired, clean up later
+		if errors.Is(err, redis.Nil) {
+			continue
 		}
 		if err != nil {
-			continue
+			return nil, memberReadFailure(err)
 		}
-		var m Member
-		if err := json.Unmarshal(data, &m); err != nil {
-			continue
+		var member Member
+		if err := json.Unmarshal(data, &member); err != nil || member.ID != id || member.ID == "" {
+			return nil, memberReadFailure(store.ErrStateCorrupt)
 		}
-		members = append(members, m)
+		member.IsSelf = member.ID == r.nodeID
+		members = append(members, &member)
 	}
 	return members, nil
 }
@@ -149,7 +192,17 @@ func (r *RedisSync) Publish(event SyncEvent) error {
 
 // Start begins the subscription goroutine and the heartbeat goroutine.
 func (r *RedisSync) Start() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return errors.New("redis sync is stopped")
+	}
+	if r.started {
+		return nil
+	}
+	r.started = true
 	pubsub := r.client.Subscribe(context.Background(), syncChannel)
+	r.pubsub = pubsub
 	go r.subscribeLoop(pubsub)
 	go r.heartbeatLoop()
 	return nil
@@ -193,9 +246,7 @@ func (r *RedisSync) heartbeatLoop() {
 		case <-r.stopCh:
 			return
 		case <-ticker.C:
-			if r.member.ID != "" {
-				_ = r.RegisterMember(r.member)
-			}
+			_ = r.refreshMember()
 		}
 	}
 }
@@ -211,14 +262,40 @@ func (r *RedisSync) Stop() error {
 	}
 	r.stopped = true
 	close(r.stopCh)
+	memberID, pubsub := r.member.ID, r.pubsub
 	r.mu.Unlock()
-	ctx := context.Background()
-	if r.member.ID != "" {
-		r.client.Del(ctx, memberKeyPrefix+r.member.ID)
-		r.client.SRem(ctx, memberSetKey, r.member.ID)
+	var subscriptionErr error
+	if pubsub != nil {
+		subscriptionErr = pubsub.Close()
+		if errors.Is(subscriptionErr, redis.ErrClosed) {
+			subscriptionErr = nil
+		}
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var memberErr error
+	if memberID != "" {
+		pipe := r.client.TxPipeline()
+		pipe.Del(ctx, memberKeyPrefix+memberID)
+		pipe.SRem(ctx, memberSetKey, memberID)
+		_, memberErr = pipe.Exec(ctx)
+	}
+	var clientErr error
 	if r.ownedClient {
-		return r.client.Close()
+		clientErr = r.client.Close()
 	}
-	return nil
+	return errors.Join(subscriptionErr, memberErr, clientErr)
+}
+
+// Serialize a heartbeat with registration and Stop. An in-flight heartbeat
+// cannot recreate a member after Stop has removed it.
+func (r *RedisSync) refreshMember() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.member.ID == "" {
+		return nil
+	}
+	return r.registerMemberLocked(ctx, r.member)
 }

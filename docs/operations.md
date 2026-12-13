@@ -35,12 +35,13 @@ The library default remains compatible unless `WithAuthRequired(true)` is set.
 |----------|---------|---------|
 | `GONACOS_ADDR` | `:8848` | Makefile listen address; the binary uses its positional address |
 | `GONACOS_LOG_LEVEL` | `INFO` | Process log level (case-insensitive: `DEBUG`, `INFO`, `WARN`, `ERROR`; unknown values default to `INFO`). `WARN` suppresses INFO lines; `ERROR` suppresses both INFO and WARN. Only affects the default stderr logger; a custom logger passed via `WithLogger` is responsible for its own filtering. |
-| `GONACOS_REDIS_ADDR` | (unset) | Redis address for storage and multi-node sync. When set, the process uses the external Redis for both snapshot persistence (key `gonacos:snapshot`) and pub/sub sync. When unset, the process starts an embedded miniredis for in-process persistence with a disk-backed dump, and runs in standalone mode (no cross-node sync). |
+| `GONACOS_REDIS_ADDR` | (unset) | Redis address for storage and multi-node sync. When set, the process uses the external Redis for independent Config/Auth records, full snapshots and Pub/Sub notifications. When unset, the process starts an embedded miniredis for in-process persistence with a disk-backed dump, and runs in standalone mode (no cross-node sync). |
 | `GONACOS_ADMIN_PASSWORD` | (unset) | Chosen password for a new administrator; does not replace restored credentials. |
 | `GONACOS_AUTH_SECRET` | random per process | Stable token signing key; share across cluster nodes. |
 | `GONACOS_SNAPSHOT_ENCRYPTION_KEY` | (unset) | Standard Base64-encoded 32-byte AES-GCM snapshot key. |
-| `GONACOS_DATA_DIR` | `<root>/.gonacos/data` | Directory for the embedded Redis disk dump (`snapshot.json`). Only used in standalone (embedded) mode. |
-| `GONACOS_SNAPSHOT_INTERVAL` | `30s` | Interval for periodic snapshot saves. Go duration syntax (e.g. `10s`, `2m`). |
+| `GONACOS_DATA_DIR` | `<root>/.gonacos/data` | Directory for independent state files and the full snapshot (`snapshot.json`). Only used in standalone (embedded) mode. |
+| `GONACOS_SNAPSHOT_INTERVAL` | `30s` | Interval for full snapshots; Config/Auth writes are committed separately. |
+| `GONACOS_STATE_REFRESH_INTERVAL` | `1s` | Refresh committed configuration for missed notifications in Redis mode; negative disables background refresh. |
 | `GONACOS_HTTP_RATE_RPS` | `0` (disabled) | Per-client-IP HTTP rate limit in requests per second. Burst defaults to 2x rps. Recommended production: `100`. |
 | `GONACOS_HTTP_MAX_BODY` | `10485760` (10 MiB) | Maximum HTTP request body size in bytes. `-1` disables the cap. |
 | `GONACOS_HTTP_WRITE_TIMEOUT` | `30s` | Maximum HTTP response write duration. `-1` disables. |
@@ -134,7 +135,7 @@ even if the underlying auth service is slow.
 ### Password storage
 
 User passwords are hashed with bcrypt (cost 12 by default) before being
-stored in the in-memory user registry and persisted to snapshots. Bcrypt
+stored in the user registry and committed to the Auth state record. Bcrypt
 includes a per-hash random salt and an adaptive work factor, so a leaked
 snapshot does not yield to offline brute-force or rainbow-table attacks
 the way a single-iteration hash would.
@@ -143,8 +144,7 @@ Snapshots written by earlier gonacos versions stored passwords as
 single-iteration SHA-256 with a separate salt. These legacy hashes still
 verify (the format is detected by the absence of the `bcrypt$` prefix),
 and on the next successful login the user's password is transparently
-re-hashed with bcrypt and the upgraded hash is persisted on the next
-snapshot save. No password reset is required.
+re-hashed with bcrypt and the upgraded hash is committed before login succeeds. No password reset is required.
 
 The bcrypt cost is tunable via the `GONACOS_BCRYPT_COST` env var for
 testing or hardware tuning; valid range is 4 (bcrypt minimum) to 31
@@ -191,99 +191,110 @@ gonacos serve :8848 --admin-password-file /etc/gonacos/admin-password --auth-sec
 
 ### Multi-node (Redis sync)
 
-For application configuration with shared account and permission management,
-use a single instance. Redis sync propagates Config and Naming events only:
-nodes publish those writes through Redis pub/sub and apply remote events via
-idempotent `ApplyRemote*` methods. Users, password changes, roles, and
-permissions are not propagated to other running nodes.
+Multiple processes share committed Config and Auth records in Redis:
 
-Multiple processes can share one Redis for Config/Naming event propagation:
-
-```
+```sh
 GONACOS_REDIS_ADDR=redis.internal:6379 gonacos serve :8848 --admin-password-file /etc/gonacos/admin-password --auth-secret-file /etc/gonacos/auth-secret
 ```
 
-All nodes accept configuration and naming reads and writes. Those writes
-are applied locally and then published asynchronously to peers. Revoking a
-user or permission on one node does not revoke access or stop notifications
-on the other nodes.
+Use the same signing secret on every node; authenticated Redis mode rejects
+startup without an explicit stable secret. Encryption and HMAC keys must also
+match when enabled. Bootstrap creates the shared administrator once.
+User, role and permission mutations are transactions against the latest
+record. Configuration reads and authorization checks load committed state;
+a completed revocation affects subsequent checks on other nodes. Requests
+that already passed authorization are not retroactively cancelled.
 
-Initialize nodes from the same identity snapshot and reuse the same signing
-secret. Independently creating the same username and password can produce
-different bcrypt hashes, so matching passwords alone do not make tokens
-portable between nodes. Each node also saves its local state to the shared
-`gonacos:snapshot` key; a running node with old identity data can overwrite a
-newer identity snapshot. For identity changes, stop all related nodes,
-update the common identity snapshot, and restart every node from that state.
+Config updates use WATCH and MULTI/EXEC. Pub/Sub messages prompt a reload of
+the committed record, so a delayed notification cannot reapply old content.
+A periodic refresh (default 1s) recovers changes missed during disconnection.
+Set `GONACOS_STATE_REFRESH_INTERVAL` or `WithStateRefreshInterval` to tune it;
+a negative duration disables only this background loop. Request-time reads
+still load the current record.
 
-Member discovery is automatic: each node registers itself in Redis with a
-10s TTL refreshed by a 3s heartbeat. `GET /v3/admin/core/cluster/node/list`
-returns all live members. A node that stops heartbeating is dropped from
-the list after the TTL expires.
+Naming continues to use asynchronous Pub/Sub and periodic snapshots.
+This change does not add transactional persistence to Naming, Namespace or
+AI registries. A snapshot of several services is also not a single
+cross-service point-in-time transaction.
 
-This mode provides **eventual consistency**, not linearizability. Two
-nodes writing to the same config key simultaneously will both apply locally
-and publish; the last pub/sub event to arrive on each node wins. For
-strong consistency, run a single gonacos process per shard.
+Member discovery registers each node with a 10s TTL and refreshes it every
+3s. The node list, lookup and status APIs read the live provider; storage
+failure returns a service error instead of a successful cached member list.
+
+Redis commit acknowledgement does not replace Redis persistence and failover
+configuration. A new node cannot infer revisions lost by a Redis rollback.
+See the official [transaction](https://redis.io/docs/latest/develop/using-commands/transactions/),
+[persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
+and [Pub/Sub](https://redis.io/docs/latest/develop/pubsub/) documentation for
+the behavior of the underlying service.
 
 ### Persistence
 
-State is persisted to Redis on a 30s ticker and on graceful shutdown under
-the `gonacos:snapshot` key. Without snapshot encryption, the stored value is
-the JSON envelope returned by the HTTP backup endpoint. With a snapshot
-encryption key configured, the value is a versioned AES-256-GCM envelope
-containing a random nonce and ciphertext. Standalone disk dumps use the same
-stored bytes as Redis.
+Config and Auth mutations are confirmed before success is returned:
 
-HTTP backup exports remain unencrypted JSON, including configuration values
-and password hashes. Enabling snapshot encryption does not rewrite existing
-plaintext backups or encrypt Redis pub/sub events. Keep exports and their
-storage private; see [Application configuration](application-config.md) for
-key configuration and migration.
+| Deployment | Independent records |
+|---|---|
+| Standalone | `<dataDir>/state/config.json`, `auth.json`, `manifest.json` |
+| External Redis | `gonacos:state:config`, `gonacos:state:auth`, `gonacos:state:manifest` |
 
-- **Standalone mode** (no `GONACOS_REDIS_ADDR`): an embedded miniredis runs
-  in-process. The envelope is also mirrored to
-  `<GONACOS_DATA_DIR>/snapshot.json` so state survives process restarts.
-  Killing the process ungracefully may lose up to 30s of writes (the periodic
-  tick window). Send `SIGINT` or `SIGTERM` for a clean shutdown that flushes
-  the final snapshot.
-- **Redis sync mode** (`GONACOS_REDIS_ADDR` set): the snapshot is stored in
-  the shared external Redis. Durability depends on the Redis instance's own
-  persistence configuration (RDB/AOF). Each node loads the currently stored
-  snapshot on startup; pub/sub does not refresh its identity state.
+Each record includes a logical name, revision and checksum. Optional
+AES-256-GCM and HMAC settings apply to these records as well as snapshots.
+Files are written under a cross-process lock using a temporary file,
+file sync, atomic replacement and directory sync. Redis updates retry only
+confirmed WATCH conflicts. A lost commit acknowledgement returns
+`ErrStateCommitUncertain`; read the state before retrying a mutation.
 
-**Atomic writes**: the disk dump is written via a temp-file-then-rename
-pattern, so a crash mid-write cannot leave a half-written dump file that
-would fail to load on next startup. The dump file is either the previous
-snapshot or the new one — never a partial write.
+Records missing after migration, invalid authentication tags, corrupt data
+and observed revision regressions are errors. HTTP returns 503 for state
+storage failures; gRPC returns a service error. Authorization does not use
+stale cached permissions during an outage. Readiness checks include both
+Auth and Config records, in addition to Redis connectivity.
 
-**Backup rotation**: when `WithSnapshotBackupCount(n)` is set (n > 0), each
-save shifts the existing dump file to `snapshot.1.json`, `snapshot.1.json`
-to `snapshot.2.json`, ..., dropping the oldest when the count is exceeded.
-This protects against a corrupted latest snapshot — the operator can
-manually promote `snapshot.1.json` to `snapshot.json` and restart. Recommended
-production value: 5.
+The full `gonacos:snapshot` record is still saved periodically (default 30s)
+and during graceful shutdown. Standalone mode also saves `snapshot.json`.
+This remains the persistence mechanism for other services and an input for
+first-time migration. Once independent Config/Auth records exist, a legacy
+snapshot cannot overwrite them during startup.
 
-The administrator-only HTTP backup endpoint (`GET /v3/admin/ops/backup`)
-provides an on-demand, unencrypted JSON snapshot for disaster recovery or
-migration.
+New HMAC-protected snapshots carry the tag and payload in one envelope.
+Encrypted payloads use AES-256-GCM with a random nonce. Legacy plaintext,
+encrypted and sidecar-HMAC snapshots remain readable for migration.
+When rotation is enabled, backups are `snapshot.json.1`,
+`snapshot.json.2`, and so on. The old main file stays present until its
+atomic replacement; rotation does not remove it first.
+
+For standalone offline recovery, stop the server and back up the entire
+data directory plus separately protected keys. In external Redis mode,
+back up the Redis dataset (including all three `gonacos:state:*` records and
+`gonacos:snapshot`) plus the keys; the local data directory is not used for
+these records. Copying only `snapshot.json` can omit the latest committed
+Config/Auth changes. For online backup, use
+`GET /v3/admin/ops/backup`: it reads current service state and fails if any
+service cannot be captured. The export is unencrypted JSON containing
+configuration values and password hashes; protect its transport and storage.
+
+Each service currently serializes its full JSON state per transaction.
+Measure the expected configuration count and write rate before selecting
+this implementation for large or write-heavy installations. Linux process
+termination tests do not establish device power-loss guarantees. Windows
+runtime durability requires separate validation.
 
 ### Health checks
 
 | Endpoint | Purpose |
 |----------|---------|
 | `GET /v3/console/health/liveness` | Process is alive (always 200 once started) |
-| `GET /v3/console/health/readiness` | Process is ready to serve traffic (pings Redis) |
+| `GET /v3/console/health/readiness` | Redis connectivity and readable Config/Auth state |
 | `GET /v3/admin/core/state/liveness` | Admin liveness |
-| `GET /v3/admin/core/state/readiness` | Admin readiness (pings Redis) |
+| `GET /v3/admin/core/state/readiness` | Admin readiness (Redis and Config/Auth state) |
 
 Configure load balancer health checks against `/v3/console/health/readiness`.
-The readiness probe pings the Redis client (external or embedded) with a 2s
+The readiness probe checks Redis plus the Config/Auth records with a 2s
 timeout and returns:
 
-- `200 OK` when Redis is reachable — the node can persist state and accept writes.
-- `503 Service Unavailable` when Redis is unreachable — load balancers should
-  stop sending traffic to a node that can't persist state.
+- `200 OK` when Redis and the Config/Auth records are readable.
+- `503 Service Unavailable` when Redis or either state record is unavailable —
+  load balancers should stop sending traffic to that node.
 
 Liveness (`/liveness`) returns 200 as long as the process is alive,
 regardless of dependency state. Use liveness for kubelet's "restart the pod"
@@ -291,7 +302,7 @@ probe and readiness for the load balancer's "route traffic here" probe.
 
 ## Backup and restore
 
-Backups capture all in-memory state as a single JSON envelope. Each service
+Backups capture current service state in a single JSON envelope. Each service
 (namespace, config, naming, auth, ai, cluster) implements its own
 snapshot/restore; the coordinator stitches them together.
 
@@ -354,8 +365,9 @@ curl -fsS -X POST -H "Authorization: Bearer $gonacos_token" \
 unset gonacos_token
 ```
 
-Restore replaces the current in-memory state wholesale. Any state present
-before the restore that is not in the backup envelope is discarded.
+Restore replaces state only for services included in `env.Services`. Omitted
+services remain unchanged. Config/Auth restoration commits new durable
+revisions; see the transaction and identity details below.
 
 ### Scheduled backup
 
@@ -374,6 +386,11 @@ Once that script is installed, schedule it with cron:
 
 ### Restore semantics
 
+Restore validates every included service before modifying state. Config/Auth
+restore operations each commit a new revision. The complete restore is not
+a single cross-service transaction: a later commit failure can leave earlier
+services restored. Inspect the response and actual state before retrying.
+
 - **Auth tokens and identity state**: with a stable signing secret, an
   unexpired token can remain valid after restart or restore when its
   credential fingerprint matches the restored password hash and the user
@@ -391,7 +408,7 @@ Once that script is installed, schedule it with cron:
 - **Cluster self member**: the running process's self identity is always
   preserved over the backup's self entry. Other members from the backup are
   merged in. In Redis sync mode, live member discovery happens via the
-  Redis hash on the next `ListMembers()` call, so backup members are
+  Redis member keys through the current member provider, so backup members are
   metadata only.
 
 ## Observability
@@ -502,29 +519,35 @@ go tool pprof http://localhost:8848/v3/admin/ops/pprof/profile?seconds=60
    unset gonacos_token
    ```
 
-### Rolling upgrade (Redis sync mode)
+### First upgrade to independent state records
 
-In Redis sync mode, Config/Naming changes continue to propagate while
-individual nodes are upgraded. Identity state is not refreshed by pub/sub;
-keep it unchanged during a rolling upgrade and follow the coordinated
-procedure above when changing users or permissions. To upgrade:
+Before moving from periodic-snapshot-only versions:
 
-1. Drain traffic from one node (e.g. mark it unhealthy in the load
-   balancer).
-2. Stop the node.
-3. Replace the binary.
-4. Start the new node — it rejoins the Redis sync group, picks up
-   subsequent pub/sub events, and serves traffic.
-5. Repeat for each node.
+1. Export an authenticated backup and preserve the original data and keys.
+2. Stop every old node before starting any new node against the same Redis.
+3. Start one new node. It imports legacy Config/Auth data only when the
+   independent records have not yet been created, then records the migration
+   manifest.
+4. Check readiness and the expected users, permissions and configurations.
+5. Start the remaining new nodes with the same signing/encryption/HMAC keys.
 
-For full state recovery (e.g. existing configs that are not subsequently
-modified), restore from a backup on the new node before joining the sync
-group. There is no leader election, so any node can be upgraded first.
+After migration, a missing independent record is a recovery error. Do not
+delete the manifest or replace records with an old snapshot to force startup.
+An intentional restore must go through the restore API and commits a new
+revision. Older binaries do not read these state records or the new inline
+HMAC envelope; reverting requires the pre-upgrade binary, backup and keys.
 
-In standalone mode, state is persisted to the embedded Redis disk dump on
-shutdown and restored on startup, so a simple stop-binary-start cycle
-preserves state. The in-place backup procedure above is still recommended
-for extra safety before upgrades.
+### Rolling upgrade with the same state format
+
+Once all nodes support independent records, drain one node, stop it, replace
+the binary and start it again. Restore traffic only after readiness succeeds,
+then repeat for the next node. A restarted node loads Config/Auth directly
+from the shared records, including changes made while it was down.
+
+Naming and other services retain their existing snapshot and notification
+behavior. Do not describe their recovery as equivalent to Config/Auth
+transactions. In standalone mode, preserve the whole data directory across
+the stop/start cycle.
 
 ### Version compatibility
 

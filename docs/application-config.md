@@ -200,36 +200,103 @@ func main() {
 
 ## 存储与恢复
 
-`WithSnapshotEncryptionKey` 接受原始的 32 字节密钥；
-`GONACOS_SNAPSHOT_ENCRYPTION_KEY` 和 `--snapshot-key-file` 接受它的标准 Base64 表示。
-快照使用 AES-256-GCM 和随机 nonce，Redis 的 `gonacos:snapshot` 值与 standalone 的
-`snapshot.json` 文件保存同一份密文格式。错误密钥、缺失密钥、密文损坏或未知加密版本
-会让启动失败，原数据不会因此被当作新实例覆盖。
+### 配置和身份修改的保存方式
 
-为迁移旧数据，读取时仍接受有效的旧 JSON 快照。启用加密后，后续保存写入密文；
-以前生成的备份文件不会自动重写。`Server.Snapshot()`、HTTP 备份导出和 Redis pub/sub
-事件保持现有格式，不因启用快照加密而全部变成密文。传输仍需使用受控网络和 TLS。
+`server.New` 默认给配置、用户、角色和权限接入事务存储，写入确认后才返回成功。
+单实例分别写入 `<dataDir>/state/config.json`、`auth.json` 和 `manifest.json`；
+外部 Redis 分别使用 `gonacos:state:config`、`gonacos:state:auth` 和
+`gonacos:state:manifest`。全量快照仍保存其他服务，也用于导出和首次迁移。
 
-快照仍按间隔保存，默认 30 秒，正常退出时也会保存。写接口成功表示内存状态已更新，
-不表示该次写入已经同步写入磁盘。进程崩溃可能丢失上次成功快照之后的更新。
-多节点模式使用 Redis pub/sub 异步同步，没有把本次修改变成事务数据库或强一致存储。
-当前 Redis 事件同步仅覆盖配置与命名服务，用户、角色和权限不会实时同步。需要统一应用账号管理时，
-本轮建议使用单实例。多节点应从同一身份快照初始化并使用同一签名密钥，身份变更后由操作者
-统一更新各节点，不能依赖在单个节点撤权来立即停止其他节点的访问。其他运行节点还可能
-把旧身份数据重新写入共享快照，所以身份调整应停止所有相关节点，更新同一身份快照后再启动。
-相同密码分别新建的账号
-可能具有不同的密码散列，因此也不能只配置相同密码就假定令牌可以跨节点使用。
+文件后端通过跨进程文件锁、临时文件同步、原子替换和目录同步保存新版本。
+Redis 后端使用 WATCH 和 MULTI/EXEC；只有明确的并发冲突会重新读取并重试。
+如果提交可能已成功，但确认丢失，返回 `store.ErrStateCommitUncertain`。
+调用方应先读取确认实际状态，再决定是否重试，避免重复写入历史记录。
 
-升级已有实例时，先备份原数据和现有密钥，保留原签名密钥，再启用认证。
-确认各应用已配置自己的账号后切换启动命令。已有管理员继续使用原密码，
-`--admin-password-file` 只用于尚未有管理员的新实例。启用加密前应安排一次可恢复的备份，
-并验证在保留原密钥的情况下可以正常重启。升级后旧格式的登录令牌需要重新登录取得；
-已有密码快照兼容，native config 静态凭证机制保持原样。
+每次网络配置读取和权限检查都会读取已提交的状态。节点 A 撤销权限或修改密码并返回成功后，
+B/C 的下一次权限检查会使用新状态。已经通过检查的在途请求不会被追溯取消。
+存储断连、记录缺失、记录损坏或检测到 revision 回退时，HTTP 返回 503，
+gRPC 返回服务错误；不会按旧缓存放行或把故障当作配置不存在。
+
+Redis Pub/Sub 触发配置刷新；漏掉通知时，后台默认每秒读取一次已提交状态，
+恢复配置监听通知。`GONACOS_STATE_REFRESH_INTERVAL` 或
+`server.WithStateRefreshInterval` 可修改间隔，负值关闭后台轮询。
+关闭轮询后，请求时的配置读取和权限检查仍读取存储。
+
+外部 Redis 的断电恢复和故障切换结果取决于 RDB/AOF 与复制设置。
+本次修改不保证 Redis 自身回退时仍保留所有已确认写入。
+命名、命名空间、AI 注册等服务仍按快照周期保存，默认 30 秒；
+它们不具备本节配置与身份事务的保存语义。
+
+### 密钥与备份
+
+`WithSnapshotEncryptionKey` 接受原始 32 字节密钥；
+`GONACOS_SNAPSHOT_ENCRYPTION_KEY` 和 `--snapshot-key-file` 接受标准 Base64。
+AES-256-GCM 同时保护独立状态记录和全量快照。启用 HMAC 后，新快照的校验标签
+与数据保存在同一封装中；读取仍兼容旧 JSON 快照和旧 `.hmac` 文件。
+错误密钥、缺失密钥、损坏或不支持的加密格式会拒绝启动，原数据不会被新实例覆盖。
+
+多节点必须共用签名密钥；启用加密或 HMAC 时，相应密钥也必须一致。
+认证模式连接外部 Redis 时，缺少显式签名密钥会拒绝启动。
+相同用户名和密码不能代替共享身份记录；不同 bcrypt 散列会产生不同凭据指纹。
+
+单实例离线备份应在停服后保存整个数据目录及另行保管的密钥。
+外部 Redis 模式不使用本地数据目录保存这些记录，应备份 Redis 数据及密钥，包含三个
+`gonacos:state:*` 记录和其他服务使用的 `gonacos:snapshot`。
+在线使用管理员 HTTP 备份接口。只复制 `snapshot.json` 可能遗漏快照之后的最新配置与身份修改。
+HTTP 导出和 `Server.Snapshot()` 返回未加密 JSON，含配置值和密码散列；
+已有明文备份不会因开启加密自动重写，Redis 通知也没有因此加密。传输应使用受控网络和 TLS。
+
+### 升级与恢复
+
+首次升级应先备份并停止所有旧节点，再启用新二进制，保留原有密钥。
+启动时读取旧快照，随后仅在尚未建立独立状态时导入配置和身份记录。
+迁移完成后，独立状态优先；旧快照不能恢复已删除的配置或撤销的权限。
+迁移标记存在但任一状态记录缺失时会拒绝启动，不能通过删除状态文件来重置管理员。
+
+旧二进制不认识新状态文件或新快照封装。回退应恢复升级前的二进制、数据备份和原密钥，
+不能让旧节点与新节点同时写同一 Redis。已经使用此格式的后续同格式升级可以逐台进行，
+就绪检查成功后再恢复该节点流量。
+
+显式恢复备份会把配置和身份作为新的 revision 提交，并替换相应服务状态。
+恢复旧身份备份会恢复旧密码和权限，符合旧凭据且未过期的 token 可能重新有效。
+全量恢复会先校验各服务输入，但各服务的提交并非一个跨服务事务；
+中途失败时已完成的服务可能已经变化，应检查状态后再决定后续操作。
+备份时任何服务读取失败都会返回错误，不会把缺少服务的 JSON 标成成功备份。
+
+### 直接引用存储接口
+
+仅调用 `config.NewService()` 或 `auth.NewService()` 仍使用内存，方便嵌入和测试。
+需要自主管理保存位置时，可显式绑定：
+
+```go
+backend, err := store.NewFileStateStore("/var/lib/myapp/config.json", store.StateOptions{
+    Name: "config",
+    EncryptionKey: encryptionKey, // 原始 32 字节；nil 表示不加密
+})
+if err != nil { return err }
+svc := config.NewService()
+defer svc.Stop()
+if err := svc.AttachStateStore(ctx, backend, true); err != nil { return err }
+return svc.PublishContext(ctx, config.PublishRequest{
+    NamespaceID: "public", GroupName: "DEFAULT_GROUP",
+    DataID: "app.env", Content: "LOG_LEVEL=info", Type: "text",
+})
+```
+
+`initialize=true` 仅允许在记录不存在时以当前内存状态创建记录；恢复已有部署应使用
+`false`，避免把意外丢失的记录当作新数据。Server 已用迁移标记管理这一点。
+自行调用 `NewRedisStateStore` 时，Redis 客户端需设置
+`ContextTimeoutEnabled: true` 与 `MaxRetries: -1`，确保请求取消有效且不自动重放结果未知的提交。
+Context 方法保留错误类型，存储失败可以用 `errors.Is(err, store.ErrStateUnavailable)` 判断。
+
+当前每个服务以整份 JSON 保存和校验状态，适合先验证实际配置规模与更新频率后使用；
+本轮未给出大规模配置或高频写入的性能结论。Linux 已覆盖进程中断恢复，
+Windows 的实际验证范围以对应验证记录为准。
 
 ## 修改范围与验证方法
 
 实现分为四部分：`pkg/client` 负责独立 HTTP 接入与格式处理，`cmd/gonacos` 负责进程启动，
-`pkg/auth`、`pkg/app` 和 `pkg/server` 负责普通 HTTP/gRPC 权限，`pkg/store` 负责快照加密。
+`pkg/auth`、`pkg/app` 和 `pkg/server` 负责普通 HTTP/gRPC 权限，`pkg/store` 负责状态事务、快照保存和加密。
 原有 native config 授权回调保持独立，嵌入调用方可以继续使用它。
 
 ```bash
@@ -241,4 +308,4 @@ GONACOS_BINARY=/tmp/gonacos-integration go test -count=1 ./test/sdkcompat ./test
 子进程集成测试只有在显式设置 `GONACOS_BINARY` 时运行。它们使用独立数据目录和测试账号，
 集群测试启动临时 Redis，不连接已有 Redis 实例。未设置变量时会明确跳过。
 单元测试覆盖权限隔离和撤权、凭据与响应错误、环境格式、子进程行为、加密恢复及损坏数据处理。
-实际执行结果见[验证记录](config-workflows-verification.md)。
+首轮结果见[应用接入验证记录](config-workflows-verification.md)，本轮结果见[状态保存验证记录](durable-state-verification.md)。

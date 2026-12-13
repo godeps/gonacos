@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"sort"
 )
@@ -11,6 +12,7 @@ type configSnapshot struct {
 	Items         []Item        `json:"items"`
 	BetaItems     []BetaItem    `json:"betaItems"`
 	History       []HistoryItem `json:"history"`
+	Capacities    []Capacity    `json:"capacities,omitempty"`
 	NextID        int64         `json:"nextId"`
 	NextHistoryID int64         `json:"nextHistoryId"`
 }
@@ -20,6 +22,21 @@ func (s *Service) SnapshotKey() string { return "config" }
 
 // Snapshot returns the full config state for backup.
 func (s *Service) Snapshot() (any, error) {
+	return s.SnapshotContext(context.Background())
+}
+
+// SnapshotContext is the context-aware version of Snapshot.
+func (s *Service) SnapshotContext(ctx context.Context) (any, error) {
+	if err := checkConfigContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.RefreshState(ctx); err != nil {
+		return nil, err
+	}
+	return s.snapshotMemory()
+}
+
+func (s *Service) snapshotMemory() (any, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snap := configSnapshot{
@@ -36,7 +53,14 @@ func (s *Service) Snapshot() (any, error) {
 		snap.BetaItems = append(snap.BetaItems, item)
 	}
 	sort.Slice(snap.BetaItems, func(i, j int) bool {
-		return itemLess(snap.BetaItems[i].Item, snap.BetaItems[j].Item)
+		a, b := snap.BetaItems[i], snap.BetaItems[j]
+		if itemLess(a.Item, b.Item) {
+			return true
+		}
+		if itemLess(b.Item, a.Item) {
+			return false
+		}
+		return a.GrayName < b.GrayName
 	})
 	snap.History = append(snap.History, s.history...)
 	sort.Slice(snap.History, func(i, j int) bool {
@@ -45,50 +69,42 @@ func (s *Service) Snapshot() (any, error) {
 		}
 		return snap.History[i].ModifyTime < snap.History[j].ModifyTime
 	})
+	for _, capacity := range s.capacity {
+		capacity.Usage, capacity.UsageSize = 0, 0
+		snap.Capacities = append(snap.Capacities, capacity)
+	}
+	sort.Slice(snap.Capacities, func(i, j int) bool {
+		if snap.Capacities[i].NamespaceID != snap.Capacities[j].NamespaceID {
+			return snap.Capacities[i].NamespaceID < snap.Capacities[j].NamespaceID
+		}
+		return snap.Capacities[i].GroupName < snap.Capacities[j].GroupName
+	})
 	return snap, nil
 }
 
 // Restore replaces all config state from the decoded snapshot.
 func (s *Service) Restore(data any) error {
-	snap, ok := data.(map[string]any)
-	if !ok {
-		return errConfigSnapshotShape
+	return s.RestoreContext(context.Background(), data)
+}
+
+// RestoreContext is the context-aware version of Restore.
+func (s *Service) RestoreContext(ctx context.Context, data any) error {
+	if err := checkConfigContext(ctx); err != nil {
+		return err
 	}
-	items, err := decodeConfigItems(snap["items"])
+	snap, err := snapshotFromValue(data)
 	if err != nil {
 		return err
 	}
-	beta, err := decodeConfigBetaItems(snap["betaItems"])
-	if err != nil {
-		return err
-	}
-	history, err := decodeConfigHistory(snap["history"])
-	if err != nil {
-		return err
-	}
-	nextID, err := decodeInt(snap["nextId"])
-	if err != nil {
-		return err
-	}
-	nextHist, err := decodeInt(snap["nextHistoryId"])
-	if err != nil {
-		return err
+	if s.stateStore() != nil {
+		return s.updateStateContext(ctx, func(candidate *Service) error {
+			candidate.applySnapshotLocked(snap)
+			return nil
+		})
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.items = map[key]Item{}
-	s.betaItems = map[grayKey]BetaItem{}
-	s.history = history
-	s.nextID = nextID
-	s.nextHistoryID = nextHist
-	for _, item := range items {
-		k := key{namespaceID: item.NamespaceID, groupName: item.GroupName, dataID: item.DataID}
-		s.items[k] = item
-	}
-	for _, item := range beta {
-		k := grayKey{namespaceID: item.NamespaceID, groupName: item.GroupName, dataID: item.DataID, grayName: item.GrayName}
-		s.betaItems[k] = item
-	}
+	s.applySnapshotLocked(snap)
 	return nil
 }
 

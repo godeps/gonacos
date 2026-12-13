@@ -264,3 +264,9 @@ var errClusterSnapshotShape = snapshotShapeError("cluster snapshot shape mismatc
 type snapshotShapeError string
 
 func (e snapshotShapeError) Error() string { return string(e) }
+
+// ValidateSnapshot checks restore input on a private state with no background resources.
+func (s *Service) ValidateSnapshot(data any) error {
+	var candidate Service
+	return candidate.Restore(data)
+}

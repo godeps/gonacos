@@ -43,7 +43,7 @@ func (e *EmbeddedRedis) Addr() string {
 // Client returns a redis.Client connected to the embedded server. The caller
 // owns the returned client and is responsible for closing it.
 func (e *EmbeddedRedis) Client() *redis.Client {
-	return redis.NewClient(&redis.Options{Addr: e.addr})
+	return redis.NewClient(&redis.Options{Addr: e.addr, ContextTimeoutEnabled: true, MaxRetries: -1})
 }
 
 // Close stops the embedded server. It does NOT persist state; the caller

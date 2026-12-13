@@ -56,7 +56,7 @@ func (h authHandler) createUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	username := formValue(r, "username")
-	user, err := h.service.CreateUser(username, formValue(r, "password"))
+	user, err := h.service.CreateUserContext(r.Context(), username, formValue(r, "password"))
 	if err != nil {
 		auditLog(h.audit, r, AuditActionUserCreate, username, err.Error(), AuditResultFailure)
 		writeAuthError(w, err)
@@ -70,7 +70,7 @@ func (h authHandler) bootstrapAdmin(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	user, err := h.service.BootstrapAdmin(formValue(r, "password"))
+	user, err := h.service.BootstrapAdminContext(r.Context(), formValue(r, "password"))
 	if err != nil {
 		writeAuthError(w, err)
 		return
@@ -83,7 +83,7 @@ func (h authHandler) deleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	username := formValue(r, "username")
-	if err := h.service.DeleteUser(username); err != nil {
+	if err := h.service.DeleteUserContext(r.Context(), username); err != nil {
 		auditLog(h.audit, r, AuditActionUserDelete, username, err.Error(), AuditResultFailure)
 		writeAuthError(w, err)
 		return
@@ -97,7 +97,7 @@ func (h authHandler) updateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	username := formValue(r, "username")
-	if err := h.service.UpdateUser(username, formValue(r, "newPassword")); err != nil {
+	if err := h.service.UpdateUserContext(r.Context(), username, formValue(r, "newPassword")); err != nil {
 		auditLog(h.audit, r, AuditActionUserUpdate, username, err.Error(), AuditResultFailure)
 		writeAuthError(w, err)
 		return
@@ -110,7 +110,7 @@ func (h authHandler) listUsers(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	page, err := h.service.ListUsers(
+	page, err := h.service.ListUsersContext(r.Context(),
 		parseInt(formValue(r, "pageNo"), 1),
 		parseInt(formValue(r, "pageSize"), 100),
 		formValue(r, "username"),
@@ -127,7 +127,7 @@ func (h authHandler) searchUsers(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	names, err := h.service.SearchUsers(formValue(r, "username"))
+	names, err := h.service.SearchUsersContext(r.Context(), formValue(r, "username"))
 	if err != nil {
 		writeAuthError(w, err)
 		return
@@ -149,7 +149,7 @@ func (h authHandler) loginResponse(w http.ResponseWriter, r *http.Request, sdk b
 		return
 	}
 	username := formValue(r, "username")
-	result, err := h.service.Login(username, formValue(r, "password"))
+	result, err := h.service.LoginContext(r.Context(), username, formValue(r, "password"))
 	if err != nil {
 		// Login runs before the auth middleware populates claims, so we
 		// synthesize the event with the form-supplied username. The IP
@@ -189,7 +189,7 @@ func (h authHandler) createRole(w http.ResponseWriter, r *http.Request) {
 	}
 	role := formValue(r, "role")
 	username := formValue(r, "username")
-	if err := h.service.CreateRole(role, username); err != nil {
+	if err := h.service.CreateRoleContext(r.Context(), role, username); err != nil {
 		auditLog(h.audit, r, AuditActionRoleCreate, role, err.Error(), AuditResultFailure)
 		writeAuthError(w, err)
 		return
@@ -204,7 +204,7 @@ func (h authHandler) deleteRole(w http.ResponseWriter, r *http.Request) {
 	}
 	role := formValue(r, "role")
 	username := formValue(r, "username")
-	if err := h.service.DeleteRole(role, username); err != nil {
+	if err := h.service.DeleteRoleContext(r.Context(), role, username); err != nil {
 		auditLog(h.audit, r, AuditActionRoleDelete, role, err.Error(), AuditResultFailure)
 		writeAuthError(w, err)
 		return
@@ -217,7 +217,7 @@ func (h authHandler) listRoles(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	page, err := h.service.ListRoles(
+	page, err := h.service.ListRolesContext(r.Context(),
 		parseInt(formValue(r, "pageNo"), 1),
 		parseInt(formValue(r, "pageSize"), 100),
 		formValue(r, "username"),
@@ -235,7 +235,7 @@ func (h authHandler) searchRoles(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	names, err := h.service.SearchRoles(formValue(r, "role"))
+	names, err := h.service.SearchRolesContext(r.Context(), formValue(r, "role"))
 	if err != nil {
 		writeAuthError(w, err)
 		return
@@ -250,7 +250,7 @@ func (h authHandler) createPermission(w http.ResponseWriter, r *http.Request) {
 	role := formValue(r, "role")
 	resource := formValue(r, "resource")
 	action := formValue(r, "action")
-	if err := h.service.CreatePermission(role, resource, action); err != nil {
+	if err := h.service.CreatePermissionContext(r.Context(), role, resource, action); err != nil {
 		auditLog(h.audit, r, AuditActionPermissionCreate, role, err.Error(), AuditResultFailure)
 		writeAuthError(w, err)
 		return
@@ -266,7 +266,7 @@ func (h authHandler) deletePermission(w http.ResponseWriter, r *http.Request) {
 	role := formValue(r, "role")
 	resource := formValue(r, "resource")
 	action := formValue(r, "action")
-	if err := h.service.DeletePermission(role, resource, action); err != nil {
+	if err := h.service.DeletePermissionContext(r.Context(), role, resource, action); err != nil {
 		auditLog(h.audit, r, AuditActionPermissionDelete, role, err.Error(), AuditResultFailure)
 		writeAuthError(w, err)
 		return
@@ -279,7 +279,7 @@ func (h authHandler) listPermissions(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	page, err := h.service.ListPermissions(
+	page, err := h.service.ListPermissionsContext(r.Context(),
 		parseInt(formValue(r, "pageNo"), 1),
 		parseInt(formValue(r, "pageSize"), 100),
 		formValue(r, "role"),
@@ -296,7 +296,7 @@ func (h authHandler) hasPermission(w http.ResponseWriter, r *http.Request) {
 	if !parseForm(w, r) {
 		return
 	}
-	exists, err := h.service.HasPermission(formValue(r, "role"), formValue(r, "resource"), formValue(r, "action"))
+	exists, err := h.service.HasPermissionContext(r.Context(), formValue(r, "role"), formValue(r, "resource"), formValue(r, "action"))
 	if err != nil {
 		writeAuthError(w, err)
 		return
@@ -305,6 +305,9 @@ func (h authHandler) hasPermission(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeAuthError(w http.ResponseWriter, err error) {
+	if writeStateFailure(w, err) {
+		return
+	}
 	status := http.StatusBadRequest
 	code := protocol.CodeParameterValidateError
 	switch {

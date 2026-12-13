@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/godeps/gonacos/pkg/app"
 	"github.com/godeps/gonacos/pkg/auth"
 	grpcsrv "github.com/godeps/gonacos/pkg/protocol/grpc"
+	"github.com/godeps/gonacos/pkg/store"
 )
 
 // requiredAuthGuard protects the normal server without changing the separate
@@ -83,8 +85,11 @@ func (g *requiredAuthGuard) authorizeRequest(ctx context.Context, method string,
 	if token == "" {
 		return g.reject(ctx, req, auth.Claims{}, grpcsrv.StatusUnauthenticated, "missing access token")
 	}
-	claims, err := g.auth.VerifyToken(token)
+	claims, err := g.auth.VerifyTokenContext(ctx, token)
 	if err != nil {
+		if isDurableStateFailure(err) {
+			return g.reject(ctx, req, auth.Claims{}, grpcsrv.StatusUnavailable, "identity state unavailable")
+		}
 		return g.reject(ctx, req, auth.Claims{}, grpcsrv.StatusUnauthenticated, "invalid or expired access token")
 	}
 	switch typeName {
@@ -97,7 +102,10 @@ func (g *requiredAuthGuard) authorizeRequest(ctx context.Context, method string,
 		if typeName != "ConfigQueryRequest" {
 			action = "w"
 		}
-		if err := g.auth.Authorize(claims, auth.ConfigResource(scope.Tenant, scope.Group, scope.DataID), action); err != nil {
+		if err := g.auth.AuthorizeContext(ctx, claims, auth.ConfigResource(scope.Tenant, scope.Group, scope.DataID), action); err != nil {
+			if isDurableStateFailure(err) {
+				return g.reject(ctx, req, claims, grpcsrv.StatusUnavailable, "identity state unavailable")
+			}
 			return g.reject(ctx, req, claims, grpcsrv.StatusPermissionDenied, "config scope denied")
 		}
 	case "ConfigBatchListenRequest":
@@ -112,7 +120,10 @@ func (g *requiredAuthGuard) authorizeRequest(ctx context.Context, method string,
 			if !validConfigScope(scope) {
 				return g.reject(ctx, req, claims, grpcsrv.StatusInvalidArgument, "invalid config scope")
 			}
-			if err := g.auth.Authorize(claims, auth.ConfigResource(scope.Tenant, scope.Group, scope.DataID), "r"); err != nil {
+			if err := g.auth.AuthorizeContext(ctx, claims, auth.ConfigResource(scope.Tenant, scope.Group, scope.DataID), "r"); err != nil {
+				if isDurableStateFailure(err) {
+					return g.reject(ctx, req, claims, grpcsrv.StatusUnavailable, "identity state unavailable")
+				}
 				return g.reject(ctx, req, claims, grpcsrv.StatusPermissionDenied, "config scope denied")
 			}
 		}
@@ -154,6 +165,8 @@ func (g *requiredAuthGuard) reject(ctx context.Context, req grpcsrv.Payload, cla
 	errorCode := 403
 	if code == grpcsrv.StatusInvalidArgument {
 		errorCode = 400
+	} else if code == grpcsrv.StatusUnavailable {
+		errorCode = 503
 	}
 	var request struct {
 		RequestID string `json:"requestId"`
@@ -194,7 +207,7 @@ func rejectedResponseType(requestType string) string {
 
 func (g *requiredAuthGuard) rejectTransport(ctx context.Context, req grpcsrv.Payload, claims auth.Claims, code int, detail string) error {
 	action := app.AuditActionAuthRejected
-	if code == grpcsrv.StatusInvalidArgument {
+	if code == grpcsrv.StatusInvalidArgument || code == grpcsrv.StatusUnavailable {
 		action = app.AuditActionRequestFailed
 	}
 	g.log(ctx, claims, action, req.Metadata.Type, detail, app.AuditResultFailure)
@@ -217,7 +230,7 @@ func (g *requiredAuthGuard) observeRequest(ctx context.Context, method string, r
 	if openGRPCControl(strings.TrimSpace(req.Metadata.Type)) {
 		return
 	}
-	claims, _ := g.auth.VerifyToken(grpcAccessToken(req))
+	claims, _ := g.auth.VerifyTokenContext(ctx, grpcAccessToken(req))
 	var result struct {
 		ResultCode int   `json:"resultCode"`
 		Success    *bool `json:"success"`
@@ -245,4 +258,8 @@ func (g *requiredAuthGuard) observeRequest(ctx context.Context, method string, r
 		outcome, detail = app.AuditResultFailure, "grpc request failed"
 	}
 	g.log(ctx, claims, action, resource, detail, outcome)
+}
+
+func isDurableStateFailure(err error) bool {
+	return errors.Is(err, store.ErrStateUnavailable) || errors.Is(err, store.ErrStateNotFound) || errors.Is(err, store.ErrStateCorrupt)
 }

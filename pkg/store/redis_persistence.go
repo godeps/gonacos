@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -44,14 +45,9 @@ type RedisPersistence struct {
 	// the caller wiring each call.
 	metrics *observability.Registry
 
-	// hmacKey authenticates the disk dump file. When non-empty, Save
-	// writes a sibling .hmac file containing the HMAC-SHA256 of the dump
-	// bytes; Load verifies the HMAC before unmarshalling and rejects a
-	// tampered dump. Empty skips both writing and verification — old
-	// dumps still load without migration. Wired by [server.New] via
-	// SetHMACKey from the resolved snapshot HMAC key (or auth secret
-	// fallback), so a single secret secures both tokens and snapshots
-	// in a default deployment.
+	// hmacKey authenticates the stored snapshot in a self-contained envelope.
+	// Legacy disk dumps with a .hmac sidecar remain readable. New saves do
+	// not require two file replacements to update data and its tag.
 	hmacKey []byte
 
 	// encryption is optional. It protects the same stored bytes in Redis
@@ -78,10 +74,10 @@ func NewRedisPersistence(client *redis.Client, coord *Coordinator, dumpPath stri
 }
 
 // SetBackupCount configures how many prior snapshots to retain on disk.
-// When n > 0, each Save shifts the existing dump file to <dumpPath>.1,
-// <dumpPath>.2, ..., <dumpPath>.n (dropping the oldest) before writing the
-// new snapshot. When n <= 0 (default), no rotation occurs and the dump file
-// is overwritten in place.
+// When n > 0, each Save copies the existing dump into <dumpPath>.1 and
+// moves earlier backup generations toward <dumpPath>.n (replacing the oldest)
+// before writing the new snapshot. The main dump remains present throughout.
+// When n <= 0 (default), no rotation occurs and the dump file is replaced in place.
 func (p *RedisPersistence) SetBackupCount(n int) {
 	if n < 0 {
 		n = 0
@@ -107,20 +103,12 @@ func (p *RedisPersistence) SetMetricsRegistry(r *observability.Registry) {
 	p.metrics = r
 }
 
-// SetHMACKey wires the HMAC-SHA256 key used to authenticate the disk dump
-// file. When set (non-empty), Save writes a sibling .hmac file containing
-// the hex-encoded HMAC of the dump bytes; Load verifies the HMAC before
-// unmarshalling and rejects a tampered dump with ErrSnapshotTampered.
-//
-// Empty key skips both writing and verification — pre-HMAC dumps still
-// load without migration, so an operator can roll forward without a
-// data migration. Once a Save runs with a key set, the .hmac file is
-// written; subsequent Loads with the same key verify it. A Load that
-// finds a dump file without a .hmac file (e.g., the first Save after
-// the key is configured, or an old dump) skips verification and loads
-// as before — only a present-but-mismatched HMAC is a failure.
-//
-// The key is copied so the caller may mutate their slice afterwards.
+// SetHMACKey configures authentication for newly saved Redis and disk
+// snapshots. The payload and its tag are written in one envelope, so a crash
+// cannot pair new data with an old tag. Legacy unsigned snapshots and legacy
+// disk sidecars remain readable for migration. An authenticated envelope
+// requires its original key; missing or incorrect keys reject loading.
+// Configure this before serving requests. The key is copied.
 func (p *RedisPersistence) SetHMACKey(key []byte) {
 	if len(key) == 0 {
 		p.hmacKey = nil
@@ -176,7 +164,7 @@ func (p *RedisPersistence) Save(ctx context.Context) error {
 	defer p.saveMu.Unlock()
 
 	start := time.Now()
-	env, err := p.coord.Snapshot()
+	env, err := p.coord.SnapshotContext(ctx)
 	if err != nil {
 		p.recordSaveResult("failure", time.Since(start))
 		return fmt.Errorf("snapshot: %w", err)
@@ -191,28 +179,31 @@ func (p *RedisPersistence) Save(ctx context.Context) error {
 		p.recordSaveResult("failure", time.Since(start))
 		return fmt.Errorf("encrypt snapshot: %w", err)
 	}
+	data, err = p.authenticateSnapshot(data)
+	if err != nil {
+		p.recordSaveResult("failure", time.Since(start))
+		return fmt.Errorf("authenticate snapshot: %w", err)
+	}
 	if err := p.client.Set(ctx, snapshotKey, data, 0).Err(); err != nil {
 		p.recordSaveResult("failure", time.Since(start))
 		return fmt.Errorf("redis set snapshot: %w", err)
 	}
 	if p.dumpPath != "" {
+		if err := ctx.Err(); err != nil {
+			p.recordSaveResult("failure", time.Since(start))
+			return err
+		}
 		if p.backupCount > 0 {
-			rotateDumpFile(p.dumpPath, p.backupCount)
+			if err := rotateDumpFile(p.dumpPath, p.backupCount); err != nil {
+				p.recordSaveResult("failure", time.Since(start))
+				return fmt.Errorf("rotate snapshot backups: %w", err)
+			}
 		}
 		if err := writeDumpFile(p.dumpPath, data); err != nil {
 			p.recordSaveResult("failure", time.Since(start))
 			return fmt.Errorf("write dump: %w", err)
 		}
-		// Authenticate the actual stored bytes, including the encryption
-		// envelope when enabled. The dump and its HMAC are replaced
-		// separately: a crash between writes can leave a stale HMAC and
-		// Load will reject that pair instead of trusting it.
-		if len(p.hmacKey) > 0 {
-			if err := writeHMACFile(p.dumpPath, p.hmacKey, data); err != nil {
-				p.recordSaveResult("failure", time.Since(start))
-				return fmt.Errorf("write dump hmac: %w", err)
-			}
-		}
+
 	}
 	p.recordSaveResult("success", time.Since(start))
 	return nil
@@ -230,7 +221,7 @@ func (p *RedisPersistence) Save(ctx context.Context) error {
 // exists alongside the dump, the dump's HMAC is verified before
 // unmarshalling. A mismatch returns ErrSnapshotTampered and the dump is
 // NOT loaded — the operator must investigate. A missing .hmac file (e.g.,
-// the first Save after the key is configured, or a pre-HMAC dump) skips
+// a pre-HMAC dump) skips
 // verification and loads as before — only a present-but-mismatched HMAC
 // is a failure, so rolling out the key never breaks existing deployments.
 func (p *RedisPersistence) Load(ctx context.Context) error {
@@ -255,19 +246,23 @@ func (p *RedisPersistence) Load(ctx context.Context) error {
 			p.recordLoadResult("failure")
 			return fmt.Errorf("read dump: %w", err)
 		}
-		// Verify HMAC before repopulating Redis. A tampered dump that
-		// loaded into Redis would persist beyond a restart even after
-		// the dump file is fixed — verify at the disk boundary.
-		if err := p.verifyDumpHMAC(data); err != nil {
-			p.recordLoadResult("failure")
-			return err
-		}
 		fromDisk = true
 	} else if err != nil {
 		p.recordLoadResult("failure")
 		return fmt.Errorf("redis get snapshot: %w", err)
 	}
-	plaintext, err := p.decryptSnapshot(data)
+	payload, authenticated, err := p.unwrapSnapshot(data)
+	if err != nil {
+		p.recordLoadResult("failure")
+		return fmt.Errorf("authenticate snapshot: %w", err)
+	}
+	if fromDisk && !authenticated {
+		if err := p.verifyDumpHMAC(data); err != nil {
+			p.recordLoadResult("failure")
+			return err
+		}
+	}
+	plaintext, err := p.decryptSnapshot(payload)
 	if err != nil {
 		p.recordLoadResult("failure")
 		return fmt.Errorf("decode snapshot: %w", err)
@@ -277,7 +272,7 @@ func (p *RedisPersistence) Load(ctx context.Context) error {
 		p.recordLoadResult("failure")
 		return fmt.Errorf("unmarshal envelope: %w", err)
 	}
-	if err := p.coord.Restore(&env); err != nil {
+	if err := p.coord.RestoreContext(ctx, &env); err != nil {
 		p.recordLoadResult("failure")
 		return fmt.Errorf("restore: %w", err)
 	}
@@ -296,7 +291,7 @@ func (p *RedisPersistence) Load(ctx context.Context) error {
 // StartPeriodic launches a goroutine that calls Save on the given interval
 // until the returned stop function is called. The goroutine exits cleanly
 // when ctx is canceled. Stop is idempotent and safe to call multiple times.
-// Stop blocks until any in-flight Save has completed, so callers can safely
+// Stop cancels any in-flight Save and waits for it to return, so callers can safely
 // call Save immediately after stop returns without racing on the dump file.
 //
 // Save errors from the periodic loop are logged via the standard log package
@@ -305,22 +300,23 @@ func (p *RedisPersistence) Load(ctx context.Context) error {
 // under gonacos_snapshot_saves_total{result="failure"}. Operators alert on
 // a non-zero failure rate.
 func (p *RedisPersistence) StartPeriodic(ctx context.Context, interval time.Duration) (stop func()) {
+	periodicCtx, cancel := context.WithCancel(ctx)
 	ticker := time.NewTicker(interval)
-	done := make(chan struct{})
 	finished := make(chan struct{})
 	var once sync.Once
 	go func() {
 		defer close(finished)
+		defer ticker.Stop()
+		defer cancel()
 		for {
 			select {
-			case <-ctx.Done():
-				ticker.Stop()
-				return
-			case <-done:
-				ticker.Stop()
+			case <-periodicCtx.Done():
 				return
 			case <-ticker.C:
-				if err := p.Save(context.Background()); err != nil {
+				if err := p.Save(periodicCtx); err != nil {
+					if periodicCtx.Err() != nil && errors.Is(err, periodicCtx.Err()) {
+						return
+					}
 					log.Printf("snapshot: periodic save failed: %v", err)
 				}
 			}
@@ -328,7 +324,7 @@ func (p *RedisPersistence) StartPeriodic(ctx context.Context, interval time.Dura
 	}()
 	return func() {
 		once.Do(func() {
-			close(done)
+			cancel()
 			<-finished
 		})
 	}
@@ -384,6 +380,23 @@ func writeDumpFile(path string, data []byte) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	// POSIX requires syncing the directory to confirm the renamed entry.
+	// Windows has different directory durability semantics; its runtime
+	// recovery guarantees are not inferred from cross-compilation.
+	if runtime.GOOS != "windows" {
+		directory, err := os.Open(dir)
+		if err != nil {
+			return fmt.Errorf("open snapshot directory after replacement: %w", err)
+		}
+		err = directory.Sync()
+		closeErr := directory.Close()
+		if err != nil {
+			return fmt.Errorf("sync snapshot directory after replacement: %w", err)
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
 	return nil
 }
 
@@ -394,7 +407,8 @@ func hmacFilePath(dumpPath string) string {
 	return dumpPath + ".hmac"
 }
 
-// writeHMACFile computes the HMAC-SHA256 of data under key and writes the
+// writeHMACFile supports legacy fixtures and migration tools. It computes the
+// HMAC-SHA256 of data under key and writes the
 // hex-encoded digest to a sibling .hmac file. The file is plain text (one
 // line, no newline) so it's greppable and diff-friendly for operators
 // inspecting rotation. Atomic write via writeDumpFile so a crash mid-write
@@ -419,8 +433,8 @@ func writeHMACFile(dumpPath string, key, data []byte) error {
 //   - No HMAC key configured: skip (nil). Old behavior — dumps load
 //     without verification. The operator opted out.
 //   - Key configured but no .hmac file: skip (nil). This is the rollout
-//     window — the first Save after the key is set writes the .hmac file;
-//     pre-existing dumps load without verification until then. A missing
+//     window — pre-existing dumps without a tag remain readable; the next
+//     Save writes an inline authenticated envelope. A missing
 //     HMAC file is not a tamper signal; a present-but-wrong one is.
 //   - Key configured and .hmac file present: compare. Mismatch returns
 //     ErrSnapshotTampered. The dump is NOT loaded.
@@ -452,30 +466,38 @@ func (p *RedisPersistence) verifyDumpHMAC(data []byte) error {
 	return nil
 }
 
-// rotateDumpFile shifts the existing dump file at path to path.1, path.1 to
-// path.2, ..., dropping the oldest (path.N) when count is exceeded. The base
-// path itself is renamed (not copied) so the rotation is atomic and there is
-// no window where both path and path.1 contain the same data. Missing files
-// are silently skipped.
-func rotateDumpFile(path string, count int) {
+// rotateDumpFile copies prior backups from highest to lowest, then copies
+// the current dump to .1. Every destination is replaced atomically, and the
+// current dump remains present until Save replaces it with a new snapshot.
+// An interrupted rotation can leave duplicate backup generations, but cannot
+// turn an existing main snapshot into an apparent first startup.
+func rotateDumpFile(path string, count int) error {
 	if count <= 0 {
-		return
+		return nil
 	}
-	// Drop the oldest; rename from highest to lowest so we don't clobber.
-	oldest := fmt.Sprintf("%s.%d", path, count)
-	if _, err := os.Stat(oldest); err == nil {
-		_ = os.Remove(oldest)
+	current, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read current snapshot: %w", err)
 	}
 	for i := count; i > 1; i-- {
 		src := fmt.Sprintf("%s.%d", path, i-1)
 		dst := fmt.Sprintf("%s.%d", path, i)
-		if _, err := os.Stat(src); err == nil {
-			_ = os.Rename(src, dst)
+		data, err := os.ReadFile(src)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read backup generation %d: %w", i-1, err)
+		}
+		if err := writeDumpFile(dst, data); err != nil {
+			return fmt.Errorf("write backup generation %d: %w", i, err)
 		}
 	}
-	// Move the current dump to .1. If the current dump doesn't exist yet
-	// (first save), there's nothing to rotate.
-	if _, err := os.Stat(path); err == nil {
-		_ = os.Rename(path, fmt.Sprintf("%s.1", path))
+	if err := writeDumpFile(fmt.Sprintf("%s.1", path), current); err != nil {
+		return fmt.Errorf("write backup generation 1: %w", err)
 	}
+	return nil
 }

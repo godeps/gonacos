@@ -145,7 +145,7 @@ func (m *authMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var claims authsvc.Claims
 	if token != "" {
-		claims, err = m.auth.VerifyToken(token)
+		claims, err = m.auth.VerifyTokenContext(r.Context(), token)
 		if err != nil {
 			m.reject(w, r, err, "invalid_token")
 			return
@@ -186,7 +186,7 @@ func (m *authMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resource := authsvc.ConfigResource(namespaceID, groupName, dataID)
-		if err := m.auth.Authorize(claims, resource, action); err != nil {
+		if err := m.auth.AuthorizeContext(r.Context(), claims, resource, action); err != nil {
 			m.reject(w, r, err, "access_denied")
 			return
 		}
@@ -224,6 +224,13 @@ func configHTTPPermission(path, method string) (string, bool) {
 }
 
 func (m *authMiddleware) reject(w http.ResponseWriter, r *http.Request, err error, reason string) {
+
+	if isStateFailure(err) {
+		auditLog(m.audit, r, AuditActionRequestFailed, r.URL.Path, "state_unavailable", AuditResultFailure)
+		writeStateFailure(w, err)
+		return
+	}
+
 	if reason == "missing_token" || reason == "invalid_token" {
 		if m.tokenBad != nil {
 			m.tokenBad.Inc()
@@ -340,6 +347,9 @@ func isAuthMiddlewareOpenPath(path string) bool {
 }
 
 func writeAuthMiddlewareError(w http.ResponseWriter, err error) {
+	if writeStateFailure(w, err) {
+		return
+	}
 	status := http.StatusUnauthorized
 	code := protocol.CodeAccessDenied
 	switch {

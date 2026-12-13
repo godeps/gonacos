@@ -34,23 +34,24 @@ import (
 //  3. Storage/snapshot access: use [Server.Coordinator], [Server.Snapshot],
 //     [Server.RedisClient] to integrate with backup/restore pipelines.
 type Server struct {
-	opts          options
-	logger        Logger
-	bundle        *app.ServiceBundle
-	coord         *store.Coordinator
-	persist       *store.RedisPersistence
-	push          *app.PushService
-	redisSync     *cluster.RedisSync
-	redisClient   *redis.Client
-	embeddedRedis *store.EmbeddedRedis
-	grpcSrv       *grpcsrv.Server
-	httpSrv       *http.Server
-	httpLn        net.Listener
-	grpcLn        net.Listener
-	tlsConfig     *tls.Config // non-nil when TLS is enabled; carries GetCertificate for hot reload
-	stopPeriodic  func()
-	stopRateGC    func()
-	stopResource  func()
+	opts             options
+	logger           Logger
+	bundle           *app.ServiceBundle
+	coord            *store.Coordinator
+	persist          *store.RedisPersistence
+	push             *app.PushService
+	redisSync        *cluster.RedisSync
+	redisClient      *redis.Client
+	embeddedRedis    *store.EmbeddedRedis
+	grpcSrv          *grpcsrv.Server
+	httpSrv          *http.Server
+	httpLn           net.Listener
+	grpcLn           net.Listener
+	tlsConfig        *tls.Config // non-nil when TLS is enabled; carries GetCertificate for hot reload
+	stopPeriodic     func()
+	stopRateGC       func()
+	stopResource     func()
+	stopStateRefresh func()
 }
 
 // New builds a Server with the given options. It constructs the service
@@ -91,6 +92,15 @@ func New(opts ...Option) (*Server, error) {
 	app.SetTrustedProxies(o.resolveTrustedProxies())
 
 	bundle := app.NewServiceBundleWithAuthSecret(o.resolveAuthSecret())
+
+	constructed := false
+	defer func() {
+		if !constructed {
+			bundle.Config.Stop()
+			bundle.Naming.Stop()
+		}
+	}()
+
 	bundle.AuthRequired = o.resolveAuthRequired() && o.NativeConfigAuth == nil
 	// Wire the server logger as the audit sink so security-relevant
 	// events (login, user/namespace/config CRUD, backup/restore) land in
@@ -108,19 +118,26 @@ func New(opts ...Option) (*Server, error) {
 	coord.Register(bundle.Cluster)
 
 	redisAddr := o.resolveRedisAddr()
+
+	if redisAddr != "" && bundle.AuthRequired && o.resolveAuthSecret() == "" {
+		return nil, fmt.Errorf("authenticated Redis mode requires a stable auth secret: set GONACOS_AUTH_SECRET or WithAuthSecret")
+	}
+
 	var embeddedRedis *store.EmbeddedRedis
 	var redisClient *redis.Client
 	dumpPath := ""
 	if redisAddr != "" {
 		redisClient = redis.NewClient(&redis.Options{
-			Addr:            redisAddr,
-			PoolSize:        o.resolveRedisPoolSize(),
-			MinIdleConns:    o.resolveRedisMinIdleConns(),
-			DialTimeout:     o.resolveRedisDialTimeout(),
-			ReadTimeout:     o.resolveRedisReadTimeout(),
-			WriteTimeout:    o.resolveRedisWriteTimeout(),
-			PoolTimeout:     o.resolveRedisPoolTimeout(),
-			ConnMaxLifetime: o.resolveRedisMaxConnAge(),
+			Addr:                  redisAddr,
+			ContextTimeoutEnabled: true,
+			MaxRetries:            -1,
+			PoolSize:              o.resolveRedisPoolSize(),
+			MinIdleConns:          o.resolveRedisMinIdleConns(),
+			DialTimeout:           o.resolveRedisDialTimeout(),
+			ReadTimeout:           o.resolveRedisReadTimeout(),
+			WriteTimeout:          o.resolveRedisWriteTimeout(),
+			PoolTimeout:           o.resolveRedisPoolTimeout(),
+			ConnMaxLifetime:       o.resolveRedisMaxConnAge(),
 		})
 	} else {
 		er, err := store.StartEmbedded()
@@ -165,7 +182,8 @@ func New(opts ...Option) (*Server, error) {
 	persist.SetMetricsRegistry(registry)
 	if err := persist.Load(context.Background()); err != nil {
 		if o.resolveStrictSnapshot() || len(encryptionKey) != 0 || errors.Is(err, store.ErrSnapshotEncryptionKeyRequired) ||
-			errors.Is(err, store.ErrSnapshotDecryptionFailed) || errors.Is(err, store.ErrInvalidEncryptedSnapshot) {
+			errors.Is(err, store.ErrSnapshotDecryptionFailed) || errors.Is(err, store.ErrInvalidEncryptedSnapshot) ||
+			errors.Is(err, store.ErrSnapshotTampered) || errors.Is(err, store.ErrSnapshotAuthenticationKeyRequired) {
 			_ = redisClient.Close()
 			if embeddedRedis != nil {
 				_ = embeddedRedis.Close()
@@ -177,17 +195,44 @@ func New(opts ...Option) (*Server, error) {
 		logger.Infof("snapshot loaded")
 	}
 
-	// Existing snapshot credentials take precedence over bootstrap options.
-	if !bundle.Auth.HasAdmin() {
+	stateCtx, stopStateSetup := context.WithTimeout(context.Background(), 30*time.Second)
+	stateErr := attachDurableServices(stateCtx, bundle, redisClient, embeddedRedis != nil, o, encryptionKey)
+	stopStateSetup()
+	if stateErr != nil {
+		_ = redisClient.Close()
+		if embeddedRedis != nil {
+			_ = embeddedRedis.Close()
+		}
+		return nil, fmt.Errorf("initialize durable state: %w", stateErr)
+	}
+
+	// Restored credentials take precedence over bootstrap options.
+	adminCtx, stopAdminSetup := context.WithTimeout(context.Background(), 60*time.Second)
+	defer stopAdminSetup()
+	hasAdmin, adminStateErr := bundle.Auth.HasAdminChecked(adminCtx)
+	if adminStateErr != nil {
+		_ = redisClient.Close()
+		if embeddedRedis != nil {
+			_ = embeddedRedis.Close()
+		}
+		return nil, fmt.Errorf("read administrator state: %w", adminStateErr)
+	}
+	if !hasAdmin {
 		password := o.resolveAdminPassword()
 		var bootstrapErr error
 		if bundle.AuthRequired && password == "" {
 			bootstrapErr = fmt.Errorf("initial administrator password is required: set GONACOS_ADMIN_PASSWORD or WithAdminPassword")
 		} else {
-			_, bootstrapErr = bundle.Auth.BootstrapAdmin(password)
+			_, bootstrapErr = bundle.Auth.BootstrapAdminContext(adminCtx, password)
+		}
+		// Another node may have initialized the same shared administrator.
+		if errors.Is(bootstrapErr, auth.ErrAdminExists) {
+			if present, err := bundle.Auth.HasAdminChecked(adminCtx); err == nil && present {
+				bootstrapErr = nil
+			}
 		}
 		if bootstrapErr != nil {
-			if bundle.AuthRequired {
+			if bundle.AuthRequired || isDurableStateFailure(bootstrapErr) {
 				_ = redisClient.Close()
 				if embeddedRedis != nil {
 					_ = embeddedRedis.Close()
@@ -288,33 +333,19 @@ func New(opts ...Option) (*Server, error) {
 	// Returns 503 when Redis is unreachable so load balancers stop sending
 	// traffic to a node that can't persist state.
 	readiness := app.ReadinessCheckerFunc(func(ctx context.Context) error {
-		return redisClient.Ping(ctx).Err()
+		if err := redisClient.Ping(ctx).Err(); err != nil {
+			return err
+		}
+		if err := bundle.Auth.RefreshState(ctx); err != nil {
+			return fmt.Errorf("identity state unavailable: %w", err)
+		}
+		if err := bundle.Config.RefreshState(ctx); err != nil {
+			return fmt.Errorf("configuration state unavailable: %w", err)
+		}
+		return nil
 	})
 
 	var redisSync *cluster.RedisSync
-	if embeddedRedis == nil {
-		host, port := splitHostPort(o.resolveAddr())
-		grpcP, _ := strconv.Atoi(port)
-		member := cluster.Member{
-			ID:       cluster.DeriveMemberID(host, port),
-			IP:       host,
-			Port:     grpcP,
-			APIPort:  grpcP,
-			GRPCPort: grpcP + 1000,
-			State:    "UP",
-			IsSelf:   true,
-		}
-		bundle.Cluster.SetMode(cluster.ModeRedis)
-		rs, err := app.SetupRedisSync(redisClient, member.ID, member, bundle.Config, bundle.Naming)
-		if err != nil {
-			_ = redisClient.Close()
-			if embeddedRedis != nil {
-				_ = embeddedRedis.Close()
-			}
-			return nil, fmt.Errorf("redis cluster: %w", err)
-		}
-		redisSync = rs
-	}
 
 	stopPeriodic := persist.StartPeriodic(context.Background(), o.resolveSnapshotInterval())
 
@@ -347,6 +378,40 @@ func New(opts ...Option) (*Server, error) {
 			_ = s.Stop()
 		}
 		return nil, fmt.Errorf("grpc listen %q: %w", grpcAddr, err)
+	}
+
+	// Publish the addresses that were actually bound, including :0 listeners.
+	memberHost, _ := splitHostPort(o.resolveAddr())
+	_, memberPort := splitHostPort(httpLn.Addr().String())
+	_, grpcPort := splitHostPort(grpcLn.Addr().String())
+	apiNumber, _ := strconv.Atoi(memberPort)
+	grpcNumber, _ := strconv.Atoi(grpcPort)
+	member := *bundle.Cluster.Self()
+	member.ID = cluster.DeriveMemberID(memberHost, memberPort)
+	member.IP, member.Port, member.APIPort = memberHost, apiNumber, apiNumber
+	member.GRPCPort, member.IsSelf, member.State = grpcNumber, true, "UP"
+	if err := bundle.Cluster.SetLocalMember(member); err != nil {
+		stopPeriodic()
+		_ = httpLn.Close()
+		_ = grpcLn.Close()
+		_ = redisClient.Close()
+		if embeddedRedis != nil {
+			_ = embeddedRedis.Close()
+		}
+		return nil, fmt.Errorf("set local member: %w", err)
+	}
+	if embeddedRedis == nil {
+		bundle.Cluster.SetMode(cluster.ModeRedis)
+		rs, err := app.SetupRedisSync(redisClient, member.ID, member, bundle.Config, bundle.Naming)
+		if err != nil {
+			stopPeriodic()
+			_ = httpLn.Close()
+			_ = grpcLn.Close()
+			_ = redisClient.Close()
+			return nil, fmt.Errorf("redis cluster: %w", err)
+		}
+		redisSync = rs
+		bundle.Cluster.SetMemberProvider(rs.ListMembersContext)
 	}
 
 	// Cap concurrent connections so a connection-flood attack cannot
@@ -548,6 +613,10 @@ func New(opts ...Option) (*Server, error) {
 		lvl, supported := s.GetLogLevel()
 		return lvl.String(), supported
 	}
+	if embeddedRedis == nil {
+		s.stopStateRefresh = startStateRefresh(bundle, logger, o.resolveStateRefreshInterval())
+	}
+	constructed = true
 	return s, nil
 }
 
@@ -622,6 +691,11 @@ func (s *Server) shutdownWithTimeout() error {
 // final state. Safe to call once; subsequent calls are no-ops on the
 // HTTP/gRPC layers (their Shutdown handles double-call gracefully).
 func (s *Server) Shutdown(ctx context.Context) error {
+	if s.stopStateRefresh != nil {
+		s.stopStateRefresh()
+	}
+	defer s.bundle.Config.Stop()
+	defer s.bundle.Naming.Stop()
 	if s.stopPeriodic != nil {
 		s.stopPeriodic()
 	}
@@ -720,12 +794,23 @@ func (s *Server) RedisClient() *redis.Client { return s.redisClient }
 
 // Snapshot captures a backup envelope of all registered snapshotters.
 func (s *Server) Snapshot() (*store.Envelope, error) {
-	return s.coord.Snapshot()
+	return s.SnapshotContext(context.Background())
 }
 
-// Restore replaces in-memory state from the given envelope.
+// SnapshotContext captures current state using the caller's deadline.
+func (s *Server) SnapshotContext(ctx context.Context) (*store.Envelope, error) {
+	return s.coord.SnapshotContext(ctx)
+}
+
+// Restore replaces service state; Config and Auth commit new revisions.
 func (s *Server) Restore(env *store.Envelope) error {
-	return s.coord.Restore(env)
+	return s.RestoreContext(context.Background(), env)
+}
+
+// RestoreContext validates input before committing individual services.
+// A whole-envelope restore is not a cross-service atomic transaction.
+func (s *Server) RestoreContext(ctx context.Context, env *store.Envelope) error {
+	return s.coord.RestoreContext(ctx, env)
 }
 
 // ReopenAuditLog closes and reopens the audit log file, if one is configured.

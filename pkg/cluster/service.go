@@ -8,10 +8,14 @@
 package cluster
 
 import (
+	"context"
 	"errors"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/godeps/gonacos/pkg/store"
 )
 
 // Mode is the deployment mode of the server.
@@ -72,12 +76,13 @@ type Plugin struct {
 
 // Service owns the in-memory cluster state.
 type Service struct {
-	mu       sync.RWMutex
-	mode     Mode
-	self     *Member
-	members  map[string]*Member
-	plugins  map[string]*Plugin
-	logLevel string
+	mu             sync.RWMutex
+	mode           Mode
+	self           *Member
+	members        map[string]*Member
+	plugins        map[string]*Plugin
+	logLevel       string
+	memberProvider func(context.Context) ([]*Member, error)
 }
 
 // NewService creates a cluster service in the given mode. In standalone mode
@@ -119,23 +124,34 @@ func NewService(mode Mode, selfIP string, apiPort, grpcPort, raftPort int) *Serv
 }
 
 // Mode returns the deployment mode.
-func (s *Service) Mode() Mode { return s.mode }
+func (s *Service) Mode() Mode {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mode
+}
 
 // Self returns the current node member.
 func (s *Service) Self() *Member {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.self
+	return cloneMember(s.self)
 }
 
 // ListMembers returns all cluster members.
 func (s *Service) ListMembers() []*Member {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.listMembersLocked()
+}
+
+func (s *Service) listMembersLocked() []*Member {
 	out := make([]*Member, 0, len(s.members))
-	for _, m := range s.members {
-		out = append(out, m)
+	for _, member := range s.members {
+		cp := cloneMember(member)
+		cp.IsSelf = s.self != nil && cp.ID == s.self.ID
+		out = append(out, cp)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
@@ -151,15 +167,12 @@ func (s *Service) GetMember(id string) (*Member, error) {
 	if !ok {
 		return nil, ErrMemberNotFound
 	}
-	return m, nil
+	return cloneMember(m), nil
 }
 
 // AddMember registers a new cluster member. Returns ErrNotClusterMode in
 // standalone mode.
 func (s *Service) AddMember(m Member) (*Member, error) {
-	if s.mode == ModeStandalone {
-		return nil, ErrNotClusterMode
-	}
 	m.ID = strings.TrimSpace(m.ID)
 	if m.ID == "" {
 		return nil, ErrMissingMemberID
@@ -167,9 +180,13 @@ func (s *Service) AddMember(m Member) (*Member, error) {
 	m.UpdatedAt = time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cp := m
-	s.members[m.ID] = &cp
-	return &cp, nil
+	if s.mode == ModeStandalone {
+		return nil, ErrNotClusterMode
+	}
+	cp := cloneMember(&m)
+	cp.IsSelf = s.self != nil && cp.ID == s.self.ID
+	s.members[m.ID] = cp
+	return cloneMember(cp), nil
 }
 
 // RemoveMember removes a cluster member. The self member cannot be removed.
@@ -200,26 +217,26 @@ func (s *Service) UpdateLookup(lookupType string) ([]*Member, error) {
 // UpdateNodes sets the cluster member list. In standalone mode this is a no-op
 // that returns the current member list.
 func (s *Service) UpdateNodes(members []Member) ([]*Member, error) {
-	if s.mode == ModeStandalone {
-		return s.ListMembers(), nil
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.members = map[string]*Member{}
-	for _, m := range members {
-		m.ID = strings.TrimSpace(m.ID)
-		if m.ID == "" {
-			continue
-		}
-		if m.ID == s.self.ID {
-			s.members[m.ID] = s.self
-			continue
-		}
-		cp := m
-		cp.UpdatedAt = time.Now()
-		s.members[m.ID] = &cp
+	if s.mode == ModeStandalone {
+		return s.listMembersLocked(), nil
 	}
-	return s.ListMembers(), nil
+	s.members = map[string]*Member{}
+	if s.self != nil {
+		s.members[s.self.ID] = s.self
+	}
+	for _, member := range members {
+		member.ID = strings.TrimSpace(member.ID)
+		if member.ID == "" || (s.self != nil && member.ID == s.self.ID) {
+			continue
+		}
+		cp := cloneMember(&member)
+		cp.IsSelf = false
+		cp.UpdatedAt = time.Now()
+		s.members[member.ID] = cp
+	}
+	return s.listMembersLocked(), nil
 }
 
 // ListPlugins returns all registered plugins.
@@ -321,10 +338,11 @@ func (s *Service) IDs() map[string]any {
 // RaftOps performs a raft operation. In standalone mode raft is not active,
 // so this returns a not-available stub.
 func (s *Service) RaftOps(command, groupId string) (map[string]any, error) {
-	if s.mode == ModeStandalone {
+	mode := s.Mode()
+	if mode == ModeStandalone {
 		return map[string]any{
 			"available": false,
-			"mode":      string(s.mode),
+			"mode":      string(mode),
 			"reason":    "standalone mode has no raft group",
 		}, nil
 	}
@@ -342,7 +360,7 @@ func (s *Service) LoaderMetrics() map[string]any {
 	defer s.mu.RUnlock()
 	return map[string]any{
 		"mode":        string(s.mode),
-		"members":     s.ListMembers(),
+		"members":     s.listMembersLocked(),
 		"reloadCount": 0,
 	}
 }
@@ -361,7 +379,7 @@ func (s *Service) CurrentClients() map[string]any {
 func (s *Service) SmartReload() map[string]any {
 	return map[string]any{
 		"reloaded": 0,
-		"mode":     string(s.mode),
+		"mode":     string(s.Mode()),
 	}
 }
 
@@ -379,7 +397,7 @@ func (s *Service) ReloadSingle(clientID string) map[string]any {
 func (s *Service) ReloadCount() map[string]any {
 	return map[string]any{
 		"count": 0,
-		"mode":  string(s.mode),
+		"mode":  string(s.Mode()),
 	}
 }
 
@@ -445,3 +463,124 @@ func seedPlugins() map[string]*Plugin {
 	}
 	return out
 }
+
+// SetLocalMember installs the actual listening identity before serving cluster
+// endpoints. It is independent of membership discovered from an external store.
+func (s *Service) SetLocalMember(member Member) error {
+	member.ID = strings.TrimSpace(member.ID)
+	if member.ID == "" {
+		return ErrMissingMemberID
+	}
+	cp := cloneMember(&member)
+	cp.IsSelf = true
+	if cp.UpdatedAt.IsZero() {
+		cp.UpdatedAt = time.Now()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.self != nil {
+		delete(s.members, s.self.ID)
+	}
+	s.self = cp
+	s.members[cp.ID] = cp
+	return nil
+}
+
+// SetMemberProvider installs current membership discovery. The provider is
+// called without Service locks and should honor its request context.
+func (s *Service) SetMemberProvider(provider func(context.Context) ([]*Member, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.memberProvider = provider
+}
+
+// ListMembersContext reads current discovered membership. ListMembers remains
+// a local cached view for embedders that cannot handle a storage error.
+func (s *Service) ListMembersContext(ctx context.Context) ([]*Member, error) {
+	if ctx == nil {
+		return nil, memberReadFailure(errors.New("context is required"))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, memberReadFailure(err)
+	}
+	s.mu.RLock()
+	provider := s.memberProvider
+	selfID := ""
+	if s.self != nil {
+		selfID = s.self.ID
+	}
+	if provider == nil {
+		members := s.listMembersLocked()
+		s.mu.RUnlock()
+		return members, nil
+	}
+	s.mu.RUnlock()
+	members, err := provider(ctx)
+	if err != nil {
+		return nil, memberReadFailure(err)
+	}
+	out := make([]*Member, 0, len(members))
+	seen := make(map[string]bool, len(members))
+	for _, member := range members {
+		if member == nil || member.ID == "" || seen[member.ID] {
+			return nil, memberReadFailure(store.ErrStateCorrupt)
+		}
+		seen[member.ID] = true
+		cp := cloneMember(member)
+		cp.IsSelf = cp.ID == selfID
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (s *Service) UpdateLookupContext(ctx context.Context, lookupType string) ([]*Member, error) {
+	_ = lookupType
+	return s.ListMembersContext(ctx)
+}
+
+// Discovered membership is owned by its provider, so a manual local update
+// cannot replace that live list.
+func (s *Service) UpdateNodesContext(ctx context.Context, members []Member) ([]*Member, error) {
+	if ctx == nil {
+		return nil, memberReadFailure(errors.New("context is required"))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, memberReadFailure(err)
+	}
+	s.mu.RLock()
+	external := s.memberProvider != nil
+	s.mu.RUnlock()
+	if !external {
+		if _, err := s.UpdateNodes(members); err != nil {
+			return nil, err
+		}
+	}
+	return s.ListMembersContext(ctx)
+}
+
+func (s *Service) LoaderMetricsContext(ctx context.Context) (map[string]any, error) {
+	members, err := s.ListMembersContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"mode": string(s.Mode()), "members": members, "reloadCount": 0,
+	}, nil
+}
+
+func cloneMember(member *Member) *Member {
+	if member == nil {
+		return nil
+	}
+	cp := *member
+	cp.Metadata = copyStringMap(member.Metadata)
+	cp.Abilities = append([]string(nil), member.Abilities...)
+	return &cp
+}
+
+type memberReadError struct{ cause error }
+
+func (e *memberReadError) Error() string   { return "cluster member storage unavailable" }
+func (e *memberReadError) Unwrap() []error { return []error{store.ErrStateUnavailable, e.cause} }
+func memberReadFailure(err error) error    { return &memberReadError{cause: err} }

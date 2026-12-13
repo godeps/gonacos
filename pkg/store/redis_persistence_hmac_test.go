@@ -2,45 +2,43 @@ package store
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
-// TestSaveWritesHMACFile verifies that when an HMAC key is configured,
-// Save writes a sibling .hmac file containing the hex-encoded
-// HMAC-SHA256 of the dump bytes.
-func TestSaveWritesHMACFile(t *testing.T) {
+// A saved snapshot contains its payload and HMAC in a single replacement.
+func TestSaveWritesInlineHMAC(t *testing.T) {
 	t.Parallel()
 	dumpPath := filepath.Join(t.TempDir(), "snapshot.json")
 	p, _, _, cleanup := newTestPersistence(t, dumpPath)
 	defer cleanup()
 	p.SetHMACKey([]byte("test-key"))
-
 	if err := p.Save(context.Background()); err != nil {
-		t.Fatalf("Save: %v", err)
+		t.Fatal(err)
 	}
-
-	hmacPath := dumpPath + ".hmac"
-	hmacData, err := os.ReadFile(hmacPath)
+	data, err := os.ReadFile(dumpPath)
 	if err != nil {
-		t.Fatalf("HMAC file not written: %v", err)
+		t.Fatal(err)
 	}
-	if len(hmacData) == 0 {
-		t.Fatal("HMAC file empty")
+	var envelope authenticatedSnapshot
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		t.Fatal(err)
 	}
-	// HMAC-SHA256 is 32 bytes -> 64 hex chars.
-	if len(hmacData) != 64 {
-		t.Errorf("HMAC file length = %d, want 64 (hex-encoded SHA-256)", len(hmacData))
+	if envelope.Version != authenticatedSnapshotVersion || len(envelope.HMAC) != 64 {
+		t.Fatal("missing inline snapshot authentication")
 	}
-	// Must be valid hex.
-	for _, c := range string(hmacData) {
-		if !strings.ContainsRune("0123456789abcdef", c) {
-			t.Errorf("HMAC file contains non-hex char %q in %q", c, hmacData)
-			break
-		}
+	if _, err := hex.DecodeString(envelope.HMAC); err != nil {
+		t.Fatal(err)
+	}
+	if _, authenticated, err := p.unwrapSnapshot(data); err != nil || !authenticated {
+		t.Fatalf("saved authentication invalid: %v", err)
+	}
+	if _, err := os.Stat(dumpPath + ".hmac"); !os.IsNotExist(err) {
+		t.Fatal("new save still requires an HMAC sidecar")
 	}
 }
 
@@ -75,7 +73,7 @@ func TestLoadAcceptsValidHMAC(t *testing.T) {
 		t.Fatalf("Save: %v", err)
 	}
 	// Flush Redis so Load falls through to the dump file path — the
-	// only path that currently verifies the HMAC.
+	// disk path; inline tags also authenticate Redis values.
 	c.FlushDB(context.Background())
 
 	if err := p.Load(context.Background()); err != nil {
@@ -182,11 +180,18 @@ func TestLoadRejectsTamperedHMACFile(t *testing.T) {
 	dumpPath := filepath.Join(t.TempDir(), "snapshot.json")
 	p, _, c, cleanup := newTestPersistence(t, dumpPath)
 	defer cleanup()
-	p.SetHMACKey([]byte("test-key"))
 
 	if err := p.Save(context.Background()); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
+	legacy, err := os.ReadFile(dumpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeHMACFile(dumpPath, []byte("test-key"), legacy); err != nil {
+		t.Fatal(err)
+	}
+	p.SetHMACKey([]byte("test-key"))
 	c.FlushDB(context.Background())
 
 	// Tamper with the .hmac file — flip a byte so it no longer
@@ -200,7 +205,7 @@ func TestLoadRejectsTamperedHMACFile(t *testing.T) {
 		t.Fatalf("write tampered hmac: %v", err)
 	}
 
-	err := p.Load(context.Background())
+	err = p.Load(context.Background())
 	if !errors.Is(err, ErrSnapshotTampered) {
 		t.Fatalf("Load with tampered .hmac: got %v, want ErrSnapshotTampered", err)
 	}

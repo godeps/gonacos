@@ -3,9 +3,6 @@ package store
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -101,11 +98,12 @@ func TestRedisPersistence_EncryptedRedisAndDiskRoundTrip(t *testing.T) {
 	if bytes.Contains(stored, []byte(secret)) || bytes.Contains(stored, []byte("PROVIDER_TOKEN")) {
 		t.Fatal("persisted snapshot contains plaintext secret data")
 	}
-	mac := hmac.New(sha256.New, hmacKey)
-	mac.Write(stored)
-	storedMAC, err := os.ReadFile(hmacFilePath(dumpPath))
-	if err != nil || string(storedMAC) != hex.EncodeToString(mac.Sum(nil)) {
-		t.Fatalf("HMAC must cover stored ciphertext: %v", err)
+	payload, authenticated, err := p.unwrapSnapshot(stored)
+	if err != nil || !authenticated || !bytes.Contains(payload, []byte(encryptedSnapshotVersion)) {
+		t.Fatalf("inline HMAC must protect the encrypted payload: %v", err)
+	}
+	if _, err := os.Stat(hmacFilePath(dumpPath)); !os.IsNotExist(err) {
+		t.Fatal("encrypted snapshot requires a separate HMAC write")
 	}
 
 	for _, source := range []string{"redis", "disk"} {

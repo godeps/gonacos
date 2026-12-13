@@ -8,26 +8,37 @@ in production and development.
 
 GoNacos is configured through command-line flags and environment variables.
 There is no external config file; the server is intentionally minimal so the
-full configuration surface is visible in `gonacos serve --help`.
+common CLI options are visible in `gonacos serve --help`; additional embedding
+and environment options are listed in the README.
 
 ### Startup modes
 
 ```
 gonacos version                # print build version
-gonacos serve [addr]           # start HTTP + gRPC servers
+gonacos serve [flags] [addr]   # start authenticated HTTP + gRPC servers
+gonacos config get|publish|delete [flags]
+gonacos run [flags] -- command [arguments...]
 ```
 
 The default HTTP listen address is `:8848`. The gRPC server follows the
 Nacos convention of HTTP port + 1000 (e.g. `8848` → `9848`).
 
+The CLI requires an administrator password on a fresh data directory and
+refuses to start after a snapshot restore error. See
+[Application configuration](application-config.md) for credential files,
+scoped application accounts, snapshot encryption, and migration details.
+The library default remains compatible unless `WithAuthRequired(true)` is set.
+
 ### Environment variables
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `GONACOS_ADDR` | `:8848` | HTTP listen address |
+| `GONACOS_ADDR` | `:8848` | Makefile listen address; the binary uses its positional address |
 | `GONACOS_LOG_LEVEL` | `INFO` | Process log level (case-insensitive: `DEBUG`, `INFO`, `WARN`, `ERROR`; unknown values default to `INFO`). `WARN` suppresses INFO lines; `ERROR` suppresses both INFO and WARN. Only affects the default stderr logger; a custom logger passed via `WithLogger` is responsible for its own filtering. |
-| `GONACOS_ROOT` | `.` | Working directory for contract files |
 | `GONACOS_REDIS_ADDR` | (unset) | Redis address for storage and multi-node sync. When set, the process uses the external Redis for both snapshot persistence (key `gonacos:snapshot`) and pub/sub sync. When unset, the process starts an embedded miniredis for in-process persistence with a disk-backed dump, and runs in standalone mode (no cross-node sync). |
+| `GONACOS_ADMIN_PASSWORD` | (unset) | Chosen password for a new administrator; does not replace restored credentials. |
+| `GONACOS_AUTH_SECRET` | random per process | Stable token signing key; share across cluster nodes. |
+| `GONACOS_SNAPSHOT_ENCRYPTION_KEY` | (unset) | Standard Base64-encoded 32-byte AES-GCM snapshot key. |
 | `GONACOS_DATA_DIR` | `<root>/.gonacos/data` | Directory for the embedded Redis disk dump (`snapshot.json`). Only used in standalone (embedded) mode. |
 | `GONACOS_SNAPSHOT_INTERVAL` | `30s` | Interval for periodic snapshot saves. Go duration syntax (e.g. `10s`, `2m`). |
 | `GONACOS_HTTP_RATE_RPS` | `0` (disabled) | Per-client-IP HTTP rate limit in requests per second. Burst defaults to 2x rps. Recommended production: `100`. |
@@ -165,7 +176,7 @@ development, CI, and small production workloads that can tolerate a restart
 on failure.
 
 ```
-gonacos serve :8848
+gonacos serve :8848 --admin-password-file /etc/gonacos/admin-password --auth-secret-file /etc/gonacos/auth-secret
 ```
 
 ### Multi-node (Redis sync)
@@ -176,7 +187,7 @@ config and naming writes to Redis pub/sub and applies remote events via
 idempotent `ApplyRemote*` methods.
 
 ```
-GONACOS_REDIS_ADDR=redis.internal:6379 gonacos serve :8848
+GONACOS_REDIS_ADDR=redis.internal:6379 gonacos serve :8848 --admin-password-file /etc/gonacos/admin-password --auth-secret-file /etc/gonacos/auth-secret
 ```
 
 Run one process per host behind a load balancer. All nodes serve both read

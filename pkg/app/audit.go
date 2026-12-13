@@ -17,6 +17,8 @@ import (
 type AuditAction string
 
 const (
+	AuditActionAuthRejected     AuditAction = "auth_rejected"
+	AuditActionRequestFailed    AuditAction = "request_failed"
 	AuditActionLogin            AuditAction = "login"
 	AuditActionLoginFailed      AuditAction = "login_failed"
 	AuditActionUserCreate       AuditAction = "user_create"

@@ -28,8 +28,9 @@ type authSnapshot struct {
 func (s *Service) SnapshotKey() string { return "auth" }
 
 // Snapshot returns users (with salted hashes), role bindings, and
-// permissions. Tokens are intentionally excluded: they are ephemeral and
-// tied to the signing secret of the current process.
+// permissions. Tokens are excluded. Their credential version is derived
+// from the persisted password hash, so password-change revocation survives
+// a restore even when nodes reuse the same token signing secret.
 func (s *Service) Snapshot() (any, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -69,10 +70,9 @@ func (s *Service) Snapshot() (any, error) {
 }
 
 // Restore replaces all user, role, and permission state. Existing tokens are
-// left intact: the signing secret is process-local, so tokens issued in this
-// process remain valid for restored users with matching password hashes. A
-// cross-process restore invalidates tokens via signature mismatch, not
-// revocation.
+// checked against the restored user, current roles, and password fingerprint.
+// Tokens can remain valid across processes that share a signing secret only
+// while those restored credentials still match.
 func (s *Service) Restore(data any) error {
 	snap, ok := data.(map[string]any)
 	if !ok {

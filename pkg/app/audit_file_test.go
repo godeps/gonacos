@@ -130,6 +130,10 @@ func TestFileAuditLoggerPreExistingDirectoryModeUnchanged(t *testing.T) {
 	if err := os.MkdirAll(nested, 0o750); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
+	// Establish the fixture's mode explicitly; the process umask may be 077.
+	if err := os.Chmod(nested, 0o750); err != nil {
+		t.Fatalf("chmod fixture: %v", err)
+	}
 	path := filepath.Join(nested, "audit.log")
 
 	if _, err := NewFileAuditLogger(path); err != nil {

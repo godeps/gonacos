@@ -60,6 +60,11 @@ func TestWriteDumpFilePreExistingDirectoryModeUnchanged(t *testing.T) {
 	if err := os.MkdirAll(nested, 0o750); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
+	// Set the fixture mode explicitly: a restrictive process umask may
+	// otherwise turn the requested 0750 into 0700 before the test starts.
+	if err := os.Chmod(nested, 0o750); err != nil {
+		t.Fatalf("chmod fixture: %v", err)
+	}
 	dumpPath := filepath.Join(nested, "snapshot.json")
 
 	if err := writeDumpFile(dumpPath, []byte("{}")); err != nil {

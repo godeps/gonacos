@@ -6,7 +6,6 @@ package sdkcompat
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -28,7 +27,7 @@ const (
 	serverPort    = 18848
 	grpcPort      = 19848
 	serverHost    = "127.0.0.1"
-	adminPassword = "nacos"
+	adminPassword = "config-test-password"
 )
 
 var (
@@ -36,68 +35,72 @@ var (
 	namingClient naming_client.INamingClient
 )
 
-func TestMain(m *testing.M) {
+func TestMain(m *testing.M) { os.Exit(runIntegrationSuite(m)) }
+
+func runIntegrationSuite(m *testing.M) int {
 	binary := os.Getenv("GONACOS_BINARY")
 	if binary == "" {
-		binary = "/tmp/gonacos-test"
+		fmt.Fprintln(os.Stderr, "SKIP sdkcompat: set GONACOS_BINARY to run subprocess integration tests")
+		return 0
+	}
+	binary, err := filepath.Abs(binary)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid GONACOS_BINARY path")
+		return 1
 	}
 	if _, err := os.Stat(binary); err != nil {
-		fmt.Fprintf(os.Stderr, "gonacos binary not found at %s: %v\n", binary, err)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "gonacos binary unavailable: %v\n", err)
+		return 1
 	}
-
-	// Remove any stale snapshot dump so each test run starts from a clean
-	// state. The server writes its dump to <cmd.Dir>/.gonacos/data/.
-	dumpDir := filepath.Join(filepath.Dir(binary), ".gonacos")
-	if err := os.RemoveAll(dumpDir); err != nil {
-		fmt.Fprintf(os.Stderr, "warn: remove dump dir: %v\n", err)
+	dir, err := os.MkdirTemp("", "gonacos-sdkcompat-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
-
-	// Kill any stale process on the port.
-	if conn, err := net.Dial("tcp", net.JoinHostPort(serverHost, strconv.Itoa(serverPort))); err == nil {
+	defer os.RemoveAll(dir)
+	logFile, err := os.Create(filepath.Join(dir, "server.log"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer logFile.Close()
+	address := net.JoinHostPort(serverHost, strconv.Itoa(serverPort))
+	if conn, err := net.DialTimeout("tcp", address, time.Second); err == nil {
 		conn.Close()
-		fmt.Fprintf(os.Stderr, "port %d already in use; cannot start gonacos\n", serverPort)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "port %d already in use; no existing process was changed\n", serverPort)
+		return 1
 	}
-
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, binary, "serve", net.JoinHostPort(serverHost, strconv.Itoa(serverPort)))
-	cmd.Dir = filepath.Dir(binary)
-	// Discard server output to avoid fd sharing with the test process,
-	// which causes "Test I/O incomplete" on exit.
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	// Give the server time to flush I/O after SIGTERM before SIGKILL.
-	cmd.Cancel = func() error {
-		return cmd.Process.Signal(os.Interrupt)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "serve", address,
+		"--grpc-addr="+net.JoinHostPort(serverHost, strconv.Itoa(grpcPort)),
+		"--data-dir="+filepath.Join(dir, "data"))
+	cmd.Dir = dir
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "GONACOS_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
 	}
+	cmd.Env = append(cmd.Env, "GONACOS_ADMIN_PASSWORD="+adminPassword,
+		"GONACOS_AUTH_SECRET=sdkcompat-test-signing-secret")
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Start(); err != nil {
-		cancel()
 		fmt.Fprintf(os.Stderr, "start gonacos: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
-
+	defer func() { cancel(); _ = cmd.Wait() }()
 	if !waitForServer(serverHost, serverPort, 10*time.Second) {
-		cancel()
-		fmt.Fprintf(os.Stderr, "gonacos did not become ready\n")
-		os.Exit(1)
+		data, _ := os.ReadFile(logFile.Name())
+		fmt.Fprintf(os.Stderr, "gonacos did not become ready: %s\n", data)
+		return 1
 	}
-
-	if !bootstrapAdmin() {
-		cancel()
-		os.Exit(1)
-	}
-
 	if !initSDK() {
-		cancel()
-		os.Exit(1)
+		return 1
 	}
 
-	exitCode := m.Run()
-	cancel()
-	_, _ = cmd.Process.Wait()
-	os.Exit(exitCode)
+	return m.Run()
 }
 
 func waitForServer(host string, port int, timeout time.Duration) bool {
@@ -111,18 +114,6 @@ func waitForServer(host string, port int, timeout time.Duration) bool {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return false
-}
-
-func bootstrapAdmin() bool {
-	url := "http://" + net.JoinHostPort(serverHost, strconv.Itoa(serverPort)) + "/v3/auth/user/admin"
-	body := "password=" + adminPassword
-	resp, err := sendForm(url, body)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "bootstrap admin: %v\n", err)
-		return false
-	}
-	fmt.Printf("bootstrap admin response: %s\n", resp)
-	return true
 }
 
 func initSDK() bool {
@@ -161,24 +152,6 @@ func initSDK() bool {
 	}
 	namingClient = naming
 	return true
-}
-
-func sendForm(url, body string) (string, error) {
-	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
 }
 
 func TestConfigPublishAndGet(t *testing.T) {
@@ -320,5 +293,18 @@ func TestNamingDeregister(t *testing.T) {
 	}
 	if !ok {
 		t.Fatal("deregister returned false")
+	}
+}
+
+func TestUnauthenticatedConfigRejected(t *testing.T) {
+	url := "http://" + net.JoinHostPort(serverHost, strconv.Itoa(serverPort)) + "/v3/client/cs/config?dataId=denied&groupName=DEFAULT_GROUP"
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous status=%d", resp.StatusCode)
 	}
 }

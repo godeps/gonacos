@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -64,6 +65,10 @@ func New(opts ...Option) (*Server, error) {
 	for _, opt := range opts {
 		opt(&o)
 	}
+	encryptionKey, err := o.resolveSnapshotEncryptionKey()
+	if err != nil {
+		return nil, err
+	}
 	logger := o.resolveLogger()
 	// Construct the observability registry and wire it into the audit
 	// pipeline BEFORE building the audit logger. buildAuditLogger calls
@@ -86,6 +91,7 @@ func New(opts ...Option) (*Server, error) {
 	app.SetTrustedProxies(o.resolveTrustedProxies())
 
 	bundle := app.NewServiceBundleWithAuthSecret(o.resolveAuthSecret())
+	bundle.AuthRequired = o.resolveAuthRequired() && o.NativeConfigAuth == nil
 	// Wire the server logger as the audit sink so security-relevant
 	// events (login, user/namespace/config CRUD, backup/restore) land in
 	// the same log stream as access logs. When an audit log file is
@@ -135,6 +141,15 @@ func New(opts ...Option) (*Server, error) {
 	redisClient.AddHook(newRedisMetricsHook(registry))
 
 	persist := store.NewRedisPersistence(redisClient, coord, dumpPath)
+	if len(encryptionKey) != 0 {
+		if err := persist.SetEncryptionKey(encryptionKey); err != nil {
+			_ = redisClient.Close()
+			if embeddedRedis != nil {
+				_ = embeddedRedis.Close()
+			}
+			return nil, err
+		}
+	}
 	persist.SetBackupCount(o.resolveSnapshotBackupCount())
 	// Wire the snapshot HMAC key so the disk dump is authenticated. A
 	// tampered dump (e.g., an attacker replacing the file to inject a
@@ -149,7 +164,8 @@ func New(opts ...Option) (*Server, error) {
 	// timestamp_seconds > 2*interval to catch a stuck periodic loop.
 	persist.SetMetricsRegistry(registry)
 	if err := persist.Load(context.Background()); err != nil {
-		if o.resolveStrictSnapshot() {
+		if o.resolveStrictSnapshot() || len(encryptionKey) != 0 || errors.Is(err, store.ErrSnapshotEncryptionKeyRequired) ||
+			errors.Is(err, store.ErrSnapshotDecryptionFailed) || errors.Is(err, store.ErrInvalidEncryptedSnapshot) {
 			_ = redisClient.Close()
 			if embeddedRedis != nil {
 				_ = embeddedRedis.Close()
@@ -161,17 +177,31 @@ func New(opts ...Option) (*Server, error) {
 		logger.Infof("snapshot loaded")
 	}
 
-	// Auto-bootstrap the default admin user (nacos/nacos) when none exists.
-	// The snapshot load above restores previously seeded users; this runs
-	// after and is a no-op when an admin was already restored. On first run
-	// (no snapshot), this seeds the admin so the console's login page works
-	// out of the box — matches Java Nacos standalone behavior. Operators
-	// should change the password after first login (the audit log records
-	// the bootstrap event).
-	if _, err := bundle.Auth.BootstrapAdmin(""); err != nil && err != auth.ErrAdminExists {
-		logger.Errorf("bootstrap admin: %v", err)
-	} else if err == nil {
-		logger.Infof("admin user %q bootstrapped with default password — change it after first login", auth.DefaultAdminUser)
+	// Existing snapshot credentials take precedence over bootstrap options.
+	if !bundle.Auth.HasAdmin() {
+		password := o.resolveAdminPassword()
+		var bootstrapErr error
+		if bundle.AuthRequired && password == "" {
+			bootstrapErr = fmt.Errorf("initial administrator password is required: set GONACOS_ADMIN_PASSWORD or WithAdminPassword")
+		} else {
+			_, bootstrapErr = bundle.Auth.BootstrapAdmin(password)
+		}
+		if bootstrapErr != nil {
+			if bundle.AuthRequired {
+				_ = redisClient.Close()
+				if embeddedRedis != nil {
+					_ = embeddedRedis.Close()
+				}
+				return nil, fmt.Errorf("bootstrap admin: %w", bootstrapErr)
+			}
+			if bootstrapErr != auth.ErrAdminExists {
+				logger.Errorf("bootstrap admin: %v", bootstrapErr)
+			}
+		} else if password == "" {
+			logger.Infof("admin user %q bootstrapped with default password — change it after first login", auth.DefaultAdminUser)
+		} else {
+			logger.Infof("admin user %q initialized", auth.DefaultAdminUser)
+		}
 	}
 
 	push := app.NewPushService(grpcsrv.NewConnectionRegistry(), bundle.Config, bundle.Naming)
@@ -188,6 +218,13 @@ func New(opts ...Option) (*Server, error) {
 		guard := &nativeConfigGuard{authorize: o.NativeConfigAuth}
 		grpcSrv.AuthorizeRequest = guard.authorizeRequest
 		push.SetConfigPushAuthorizer(guard.allowPush)
+		push.SetOnUnregister(guard.forget)
+	} else if bundle.AuthRequired {
+		guard := &requiredAuthGuard{auth: bundle.Auth, audit: bundle.AuditLogger}
+		grpcSrv.AuthorizeRequest = guard.authorizeRequest
+		grpcSrv.ObserveRequest = guard.observeRequest
+		push.SetConfigPushAuthorizer(guard.allowPush)
+		push.SetServicePushAuthorizer(guard.allowServicePush)
 		push.SetOnUnregister(guard.forget)
 	}
 	// Forward gRPC panic recovery logs to the same logger the HTTP side

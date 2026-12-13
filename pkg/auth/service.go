@@ -557,14 +557,15 @@ func (s *Service) Login(username, password string) (LoginResult, error) {
 		}
 	}
 	roles := s.userRoles[username]
-	token, err := s.tokens.issue(username, user.GlobalAdmin, roles, DefaultTokenTTL)
+	globalAdmin := user.GlobalAdmin || roles[AdminRole]
+	token, err := s.tokens.issue(username, globalAdmin, roles, DefaultTokenTTL, userCredentialVersion(user))
 	if err != nil {
 		return LoginResult{}, err
 	}
 	return LoginResult{
 		AccessToken: token,
 		TokenTTL:    DefaultTokenTTL,
-		GlobalAdmin: user.GlobalAdmin,
+		GlobalAdmin: globalAdmin,
 		Username:    username,
 	}, nil
 }
@@ -579,7 +580,35 @@ type LoginResult struct {
 
 // VerifyToken validates a token string and returns the claims.
 func (s *Service) VerifyToken(token string) (Claims, error) {
-	return s.tokens.verify(token)
+	claims, err := s.tokens.verify(token)
+	if err != nil {
+		return Claims{}, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	user, ok := s.users[claims.Username]
+	if !ok || !user.Enabled {
+		return Claims{}, ErrInvalidToken
+	}
+	// The password hash is persisted, unlike the in-process revocation
+	// counter. Binding tokens to its fingerprint keeps password changes and
+	// delete/recreate revocations effective after restart with a shared key.
+	// Legacy tokens without this binding must authenticate again.
+	if subtle.ConstantTimeCompare([]byte(claims.CredentialVersion), []byte(userCredentialVersion(user))) != 1 {
+		return Claims{}, ErrExpiredToken
+	}
+	// Membership can change during a token's lifetime. Never authorize
+	// using the roles or administrator flag captured at login time.
+	claims.Roles = make(map[string]bool, len(s.userRoles[claims.Username]))
+	for role, bound := range s.userRoles[claims.Username] {
+		claims.Roles[role] = bound
+	}
+	claims.GlobalAdmin = user.GlobalAdmin || claims.Roles[AdminRole]
+	return claims, nil
+}
+
+func userCredentialVersion(user *User) string {
+	return sha256Hex(user.Salt + "\x00" + user.Password)
 }
 
 // Authorize checks whether the given claims may perform action on resource.
@@ -587,17 +616,25 @@ func (s *Service) VerifyToken(token string) (Claims, error) {
 //   - "{namespaceId}:{group}:{signType}/{resourceName}" for config/naming
 //   - "console/users", "console/roles", "console/permissions" for console auth
 func (s *Service) Authorize(claims Claims, resource, action string) error {
-	if claims.GlobalAdmin {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	user, ok := s.users[claims.Username]
+	if !ok || !user.Enabled {
+		return ErrAccessDenied
+	}
+	roles := s.userRoles[claims.Username]
+	if user.GlobalAdmin || roles[AdminRole] {
 		return nil
 	}
 	if resource == "" {
 		return nil
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for role := range claims.Roles {
+	for role, bound := range roles {
+		if !bound {
+			continue
+		}
 		for _, p := range s.permissions[role] {
-			if p.Resource != resource {
+			if !resourceMatches(p.Resource, resource) {
 				continue
 			}
 			if p.Action == action || p.Action == "rw" || p.Action == "" {
@@ -606,6 +643,19 @@ func (s *Service) Authorize(claims Claims, resource, action string) error {
 		}
 	}
 	return ErrAccessDenied
+}
+
+// HasAdmin reports whether an administrator has already been initialized.
+// It is used after snapshot restore to avoid replacing an existing password.
+func (s *Service) HasAdmin() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for username, user := range s.users {
+		if user.GlobalAdmin || s.userRoles[username][AdminRole] {
+			return true
+		}
+	}
+	return false
 }
 
 // HasGlobalAdmin returns whether the user holds the ROLE_ADMIN binding.
@@ -778,12 +828,13 @@ func newTokenManager(secret string) *tokenManager {
 
 // Claims is the verified token payload.
 type Claims struct {
-	Username    string          `json:"username"`
-	GlobalAdmin bool            `json:"admin"`
-	Roles       map[string]bool `json:"roles"`
-	IssuedAt    int64           `json:"iat"`
-	ExpiresAt   int64           `json:"exp"`
-	Gen         int64           `json:"gen,omitempty"`
+	Username          string          `json:"username"`
+	GlobalAdmin       bool            `json:"admin"`
+	Roles             map[string]bool `json:"roles"`
+	IssuedAt          int64           `json:"iat"`
+	ExpiresAt         int64           `json:"exp"`
+	Gen               int64           `json:"gen,omitempty"`
+	CredentialVersion string          `json:"credentialVersion,omitempty"`
 }
 
 type tokenHeader struct {
@@ -791,7 +842,7 @@ type tokenHeader struct {
 	Typ string `json:"typ"`
 }
 
-func (t *tokenManager) issue(username string, globalAdmin bool, roles map[string]bool, ttlSeconds int) (string, error) {
+func (t *tokenManager) issue(username string, globalAdmin bool, roles map[string]bool, ttlSeconds int, credentialVersion ...string) (string, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
@@ -811,6 +862,9 @@ func (t *tokenManager) issue(username string, globalAdmin bool, roles map[string
 		IssuedAt:    now.Unix(),
 		ExpiresAt:   now.Add(time.Duration(ttlSeconds) * time.Second).Unix(),
 		Gen:         t.nextGen,
+	}
+	if len(credentialVersion) != 0 {
+		claims.CredentialVersion = credentialVersion[0]
 	}
 	claimsJSON, _ := json.Marshal(claims)
 	encoded := base64.RawURLEncoding.EncodeToString(headerJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
@@ -842,7 +896,10 @@ func (t *tokenManager) verify(token string) (Claims, error) {
 	t.mu.Lock()
 	gen := t.revokedByUser[claims.Username]
 	t.mu.Unlock()
-	if claims.Gen < gen {
+	// Version-bound service tokens use the persisted password fingerprint
+	// in Service.VerifyToken. Local generations are not shared by nodes and
+	// must not reject a current token issued by another restored instance.
+	if claims.CredentialVersion == "" && claims.Gen < gen {
 		return Claims{}, ErrExpiredToken
 	}
 	return claims, nil

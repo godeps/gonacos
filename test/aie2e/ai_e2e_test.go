@@ -25,66 +25,78 @@ const (
 	serverPort    = 18868
 	grpcPort      = 19868
 	serverHost    = "127.0.0.1"
-	adminPassword = "nacos"
+	adminPassword = "config-test-password"
 )
 
 var token string
 
-func TestMain(m *testing.M) {
+func TestMain(m *testing.M) { os.Exit(runIntegrationSuite(m)) }
+
+func runIntegrationSuite(m *testing.M) int {
 	binary := os.Getenv("GONACOS_BINARY")
 	if binary == "" {
-		binary = "/tmp/gonacos-test"
+		fmt.Fprintln(os.Stderr, "SKIP aie2e: set GONACOS_BINARY to run subprocess integration tests")
+		return 0
+	}
+	binary, err := filepath.Abs(binary)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid GONACOS_BINARY path")
+		return 1
 	}
 	if _, err := os.Stat(binary); err != nil {
-		fmt.Fprintf(os.Stderr, "gonacos binary not found at %s: %v\n", binary, err)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "gonacos binary unavailable: %v\n", err)
+		return 1
 	}
-
-	dumpDir := filepath.Join(filepath.Dir(binary), ".gonacos-aie2e")
-	_ = os.RemoveAll(dumpDir)
-
-	if conn, err := net.Dial("tcp", net.JoinHostPort(serverHost, strconv.Itoa(serverPort))); err == nil {
+	dir, err := os.MkdirTemp("", "gonacos-aie2e-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer os.RemoveAll(dir)
+	logFile, err := os.Create(filepath.Join(dir, "server.log"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer logFile.Close()
+	address := net.JoinHostPort(serverHost, strconv.Itoa(serverPort))
+	if conn, err := net.DialTimeout("tcp", address, time.Second); err == nil {
 		conn.Close()
-		fmt.Fprintf(os.Stderr, "port %d already in use\n", serverPort)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "port %d already in use; no existing process was changed\n", serverPort)
+		return 1
 	}
-
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, binary, "serve", net.JoinHostPort(serverHost, strconv.Itoa(serverPort)))
-	cmd.Dir = filepath.Dir(binary)
-	// Isolate snapshot data so each run starts fresh.
-	cmd.Env = append(os.Environ(), "GONACOS_DATA_DIR="+dumpDir)
-	// Discard server output to keep test logs clean.
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "serve", address,
+		"--grpc-addr="+net.JoinHostPort(serverHost, strconv.Itoa(grpcPort)),
+		"--data-dir="+filepath.Join(dir, "data"))
+	cmd.Dir = dir
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "GONACOS_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GONACOS_ADMIN_PASSWORD="+adminPassword,
+		"GONACOS_AUTH_SECRET=aie2e-test-signing-secret")
+	cmd.Stdout, cmd.Stderr = logFile, logFile
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Start(); err != nil {
-		cancel()
 		fmt.Fprintf(os.Stderr, "start gonacos: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
-
+	defer func() { cancel(); _ = cmd.Wait() }()
 	if !waitForServer(serverHost, serverPort, 10*time.Second) {
-		cancel()
-		fmt.Fprintf(os.Stderr, "gonacos did not become ready\n")
-		os.Exit(1)
-	}
-	if !bootstrapAdmin() {
-		cancel()
-		fmt.Fprintf(os.Stderr, "bootstrap admin failed\n")
-		os.Exit(1)
+		data, _ := os.ReadFile(logFile.Name())
+		fmt.Fprintf(os.Stderr, "gonacos did not become ready: %s\n", data)
+		return 1
 	}
 	if !loginAdmin() {
-		cancel()
-		fmt.Fprintf(os.Stderr, "login failed\n")
-		os.Exit(1)
+		fmt.Fprintln(os.Stderr, "login failed")
+		return 1
 	}
 
-	exitCode := m.Run()
-	cancel()
-	_, _ = cmd.Process.Wait()
-	os.Exit(exitCode)
+	return m.Run()
 }
 
 func waitForServer(host string, port int, timeout time.Duration) bool {
@@ -96,25 +108,6 @@ func waitForServer(host string, port int, timeout time.Duration) bool {
 			return true
 		}
 		time.Sleep(100 * time.Millisecond)
-	}
-	return false
-}
-
-func bootstrapAdmin() bool {
-	u := fmt.Sprintf("http://%s/v3/auth/user/admin", net.JoinHostPort(serverHost, strconv.Itoa(serverPort)))
-	resp, err := http.Post(u, "application/x-www-form-urlencoded", strings.NewReader("password="+adminPassword))
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	// Status 200 = newly created. Status 400 with code 409 = already exists.
-	if resp.StatusCode == 200 {
-		return true
-	}
-	var env resultEnvelope
-	if err := json.Unmarshal(body, &env); err == nil && env.Code == 409 {
-		return true
 	}
 	return false
 }
@@ -266,8 +259,15 @@ func TestE2EPromptLifecycle(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("list: status %d, body %s", status, string(body))
 	}
-	var list []map[string]any
-	decodeData(t, body, &list)
+	var page struct {
+		Items []map[string]any `json:"pageItems"`
+		Total int              `json:"totalCount"`
+	}
+	decodeData(t, body, &page)
+	if page.Total < 1 {
+		t.Fatal("created entry missing from list count")
+	}
+	list := page.Items
 	found := false
 	for _, p := range list {
 		if p["id"] == id {
@@ -333,8 +333,15 @@ func TestE2ESkillLifecycle(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("list: status %d, body %s", status, string(body))
 	}
-	var list []map[string]any
-	decodeData(t, body, &list)
+	var page struct {
+		Items []map[string]any `json:"pageItems"`
+		Total int              `json:"totalCount"`
+	}
+	decodeData(t, body, &page)
+	if page.Total < 1 {
+		t.Fatal("created entry missing from list count")
+	}
+	list := page.Items
 	found := false
 	for _, s := range list {
 		if s["id"] == id {
@@ -368,8 +375,15 @@ func TestE2EMcpServerLifecycle(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("list: status %d, body %s", status, string(body))
 	}
-	var list []map[string]any
-	decodeData(t, body, &list)
+	var page struct {
+		Items []map[string]any `json:"pageItems"`
+		Total int              `json:"totalCount"`
+	}
+	decodeData(t, body, &page)
+	if page.Total < 1 {
+		t.Fatal("created entry missing from list count")
+	}
+	list := page.Items
 	found := false
 	for _, m := range list {
 		if m["id"] == id {

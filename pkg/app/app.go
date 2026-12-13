@@ -41,8 +41,10 @@ type ServiceBundle struct {
 	Config    *configsvc.Service
 	Naming    *namingsvc.Service
 	Auth      *authsvc.Service
-	AI        *aivsvc.Service
-	Cluster   *clustersvc.Service
+	// AuthRequired protects network APIs. Direct service calls remain trusted.
+	AuthRequired bool
+	AI           *aivsvc.Service
+	Cluster      *clustersvc.Service
 
 	// AuditLogger, when non-nil, receives security-relevant events
 	// (login, user/namespace/config CRUD, backup/restore). The HTTP
@@ -250,7 +252,7 @@ func NewHandlerWithServicesAndRegistry(root string, services *ServiceBundle, coo
 		})
 	})
 
-	return newAuthMiddleware(authSvc, mux, registry)
+	return newAuthMiddlewareWithPolicy(authSvc, mux, registry, services.AuthRequired, services.AuditLogger)
 }
 
 func okHandler(data string) http.HandlerFunc {

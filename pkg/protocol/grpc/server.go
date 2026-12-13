@@ -143,6 +143,11 @@ type Server struct {
 	// authenticate its setup frame and then send an unauthorized request.
 	AuthorizeRequest func(context.Context, string, Payload) error
 
+	// ObserveRequest receives a completed unary handler result. Rejected
+	// authorization attempts are handled by AuthorizeRequest itself. It must
+	// not alter request/response payloads or write a response.
+	ObserveRequest func(context.Context, string, Payload, Payload, error)
+
 	// activeStreams tracks the number of in-flight gRPC requests
 	// (unary + streaming). Incremented on ServeHTTP entry, decremented
 	// on exit via defer. Reported via gonacos_grpc_active_streams gauge
@@ -891,6 +896,9 @@ func (s *Server) handleUnary(ctx context.Context, w http.ResponseWriter, r *http
 		}
 	}
 	resp, err := h(ctx, req)
+	if s.ObserveRequest != nil {
+		s.ObserveRequest(ctx, r.URL.Path, req, resp, err)
+	}
 	if err != nil {
 		code, msg := statusFromError(err)
 		writeGRPCStatus(w, code, msg)

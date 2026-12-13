@@ -77,7 +77,7 @@ func (g *requiredAuthGuard) authorizeRequest(ctx context.Context, method string,
 		return nil
 	}
 	if method != "/Request/request" {
-		return g.reject(ctx, req, auth.Claims{}, grpcsrv.StatusPermissionDenied, "business request method denied")
+		return g.rejectTransport(ctx, req, auth.Claims{}, grpcsrv.StatusPermissionDenied, "business request method denied")
 	}
 	token := grpcAccessToken(req)
 	if token == "" {
@@ -143,6 +143,56 @@ func validConfigScope(scope configScope) bool {
 }
 
 func (g *requiredAuthGuard) reject(ctx context.Context, req grpcsrv.Payload, claims auth.Claims, code int, detail string) error {
+	cause := g.rejectTransport(ctx, req, claims, code, detail)
+	responseType := rejectedResponseType(strings.TrimSpace(req.Metadata.Type))
+	if responseType == "" {
+		return cause
+	}
+	// Nacos RemoteRequestAuthFilter returns the handler's response class with
+	// NO_RIGHT (403). A transport error makes SDKs reconnect a healthy
+	// channel; older SDKs also retry a generic ErrorResponse.
+	errorCode := 403
+	if code == grpcsrv.StatusInvalidArgument {
+		errorCode = 400
+	}
+	var request struct {
+		RequestID string `json:"requestId"`
+	}
+	_ = json.Unmarshal(req.Body.Value, &request)
+	body, _ := json.Marshal(struct {
+		ResultCode int    `json:"resultCode"`
+		ErrorCode  int    `json:"errorCode"`
+		Success    bool   `json:"success"`
+		Message    string `json:"message"`
+		RequestID  string `json:"requestId"`
+	}{ResultCode: 500, ErrorCode: errorCode, Message: detail, RequestID: request.RequestID})
+	return &grpcsrv.ResponseError{
+		Response: grpcsrv.Payload{
+			Metadata: grpcsrv.Metadata{Type: responseType},
+			Body:     grpcsrv.Any{TypeURL: "type.googleapis.com/" + responseType, Value: body},
+		},
+		Cause: cause,
+	}
+}
+
+// Keep the exceptional response names consistent with RegisterConfigHandlers
+// and RegisterNamingHandlers. Unknown types retain their transport error.
+func rejectedResponseType(requestType string) string {
+	switch requestType {
+	case "ConfigBatchListenRequest":
+		return "ConfigChangeBatchListenResponse"
+	case "ServiceQueryRequest":
+		return "QueryServiceResponse"
+	case "ConfigQueryRequest", "ConfigPublishRequest", "ConfigRemoveRequest", "ConfigBatchPublishRequest",
+		"InstanceRequest", "BatchInstanceRequest", "SubscribeServiceRequest", "ServiceListRequest",
+		"NotifySubscriberRequest", "PromptRequest", "SkillRequest":
+		return strings.TrimSuffix(requestType, "Request") + "Response"
+	default:
+		return ""
+	}
+}
+
+func (g *requiredAuthGuard) rejectTransport(ctx context.Context, req grpcsrv.Payload, claims auth.Claims, code int, detail string) error {
 	action := app.AuditActionAuthRejected
 	if code == grpcsrv.StatusInvalidArgument {
 		action = app.AuditActionRequestFailed

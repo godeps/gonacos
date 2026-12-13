@@ -890,8 +890,15 @@ func (s *Server) handleUnary(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	if s.AuthorizeRequest != nil {
 		if err := s.AuthorizeRequest(ctx, r.URL.Path, req); err != nil {
-			code, msg := statusFromError(err)
-			writeGRPCStatus(w, code, msg)
+			// Nacos business rejections are typed response messages on a
+			// healthy RPC. Transport failures still use gRPC status codes.
+			var responseErr *ResponseError
+			if errors.As(err, &responseErr) {
+				writeGRPCPayload(w, responseErr.Response)
+			} else {
+				code, msg := statusFromError(err)
+				writeGRPCStatus(w, code, msg)
+			}
 			return
 		}
 	}

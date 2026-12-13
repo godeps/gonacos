@@ -79,6 +79,25 @@ func TestRequiredGRPCConfigScopesAndAudit(t *testing.T) {
 			if !errors.As(err, &status) || status.Code != tc.code {
 				t.Fatalf("error=%v want code=%d", err, tc.code)
 			}
+			var responseErr *grpcsrv.ResponseError
+			if !errors.As(err, &responseErr) {
+				t.Fatalf("known business request returned transport error: %v", err)
+			}
+			var body struct {
+				ResultCode int  `json:"resultCode"`
+				ErrorCode  int  `json:"errorCode"`
+				Success    bool `json:"success"`
+			}
+			if err := json.Unmarshal(responseErr.Response.Body.Value, &body); err != nil {
+				t.Fatal(err)
+			}
+			wantError := 403
+			if tc.code == grpcsrv.StatusInvalidArgument {
+				wantError = 400
+			}
+			if body.ResultCode != 500 || body.ErrorCode != wantError || body.Success {
+				t.Fatalf("invalid business failure: %s", responseErr.Response.Body.Value)
+			}
 			if len(audit.events) != before+1 || audit.events[before].Result != app.AuditResultFailure {
 				t.Fatal("missing failed audit event")
 			}
@@ -261,5 +280,56 @@ func TestEncryptedSnapshotStartupFailsWithoutCorrectKey(t *testing.T) {
 				t.Fatal("failed startup overwrote snapshot")
 			}
 		})
+	}
+}
+
+// The Nacos response type is not always Request -> Response. In particular,
+// listen and service-query failures must decode into the SDK's expected types.
+func TestRequiredGRPCRejectionResponseTypes(t *testing.T) {
+	guard := &requiredAuthGuard{auth: auth.NewService()}
+	for _, tc := range []struct{ requestType, responseType string }{
+		{"ConfigQueryRequest", "ConfigQueryResponse"},
+		{"ConfigPublishRequest", "ConfigPublishResponse"},
+		{"ConfigRemoveRequest", "ConfigRemoveResponse"},
+		{"ConfigBatchPublishRequest", "ConfigBatchPublishResponse"},
+		{"ConfigBatchListenRequest", "ConfigChangeBatchListenResponse"},
+		{"InstanceRequest", "InstanceResponse"},
+		{"BatchInstanceRequest", "BatchInstanceResponse"},
+		{"SubscribeServiceRequest", "SubscribeServiceResponse"},
+		{"ServiceQueryRequest", "QueryServiceResponse"},
+		{"ServiceListRequest", "ServiceListResponse"},
+		{"NotifySubscriberRequest", "NotifySubscriberResponse"},
+		{"PromptRequest", "PromptResponse"},
+		{"SkillRequest", "SkillResponse"},
+	} {
+		t.Run(tc.requestType, func(t *testing.T) {
+			req := grpcsrv.Payload{Metadata: grpcsrv.Metadata{Type: tc.requestType},
+				Body: grpcsrv.Any{Value: []byte(`{"requestId":"request-1"}`)}}
+			err := guard.authorizeRequest(context.Background(), "/Request/request", req)
+			var responseErr *grpcsrv.ResponseError
+			if !errors.As(err, &responseErr) || responseErr.Response.Metadata.Type != tc.responseType {
+				t.Fatalf("response error = %#v; want %s", err, tc.responseType)
+			}
+			var response struct {
+				RequestID string `json:"requestId"`
+			}
+			if err := json.Unmarshal(responseErr.Response.Body.Value, &response); err != nil || response.RequestID != "request-1" {
+				t.Fatalf("request ID lost: %s, %v", responseErr.Response.Body.Value, err)
+			}
+		})
+	}
+	for _, tc := range []struct{ method, requestType string }{
+		{"/BiRequestStream/requestBiStream", "ConfigQueryRequest"},
+		{"/RequestStream/requestStream", "ConfigQueryRequest"},
+		{"/Other/request", "ConfigQueryRequest"},
+		{"/Request/request", "UnknownRequest"},
+	} {
+		err := guard.authorizeRequest(context.Background(), tc.method,
+			grpcsrv.Payload{Metadata: grpcsrv.Metadata{Type: tc.requestType}})
+		var responseErr *grpcsrv.ResponseError
+		var statusErr *grpcsrv.StatusError
+		if errors.As(err, &responseErr) || !errors.As(err, &statusErr) {
+			t.Fatalf("%s %s: expected transport rejection, got %v", tc.method, tc.requestType, err)
+		}
 	}
 }

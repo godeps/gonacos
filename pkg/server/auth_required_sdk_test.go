@@ -121,6 +121,11 @@ func TestRequiredAuthOfficialSDK(t *testing.T) {
 	if ok, err := reader.DeleteConfig(param); err == nil || ok {
 		t.Fatalf("reader delete ok=%v err=%v", ok, err)
 	}
+	// Permission failures must leave the shared SDK connection usable. The
+	// same client will also keep its background listen RPCs active below.
+	if value, err := reader.GetConfig(param); err != nil || value != "VALUE=1" {
+		t.Fatalf("reader after denied operations=%q err=%v", value, err)
+	}
 	changes := make(chan string, 16)
 	if err := reader.ListenConfig(vo.ConfigParam{Group: param.Group, DataId: param.DataId, OnChange: func(_, _, _, value string) {
 		select {
@@ -168,6 +173,7 @@ waitUpdate:
 		t.Fatalf("post-revoke update ok=%v err=%v", ok, err)
 	}
 	timer.Reset(700 * time.Millisecond)
+waitRevoked:
 	for {
 		select {
 		case value := <-changes:
@@ -175,10 +181,33 @@ waitUpdate:
 				t.Fatal("revoked subscriber received new content")
 			}
 		case <-timer.C:
-			if ok, err := writer.DeleteConfig(param); err != nil || !ok {
-				t.Fatalf("writer delete ok=%v err=%v", ok, err)
+			break waitRevoked
+		}
+	}
+	// Regranting the role must allow both foreground reads and the existing
+	// listener to resume on this client, without reconstructing the client.
+	if err := srv.bundle.Auth.CreateRole("reader", "sdk-reader"); err != nil {
+		t.Fatal(err)
+	}
+	if value, err := reader.GetConfig(param); err != nil || value != "VALUE=3" {
+		t.Fatalf("reader after role restoration=%q err=%v", value, err)
+	}
+	param.Content = "VALUE=4"
+	if ok, err := writer.PublishConfig(param); err != nil || !ok {
+		t.Fatalf("post-restore update ok=%v err=%v", ok, err)
+	}
+	timer.Reset(5 * time.Second)
+	for {
+		select {
+		case value := <-changes:
+			if value == "VALUE=4" {
+				if ok, err := writer.DeleteConfig(param); err != nil || !ok {
+					t.Fatalf("writer delete ok=%v err=%v", ok, err)
+				}
+				return
 			}
-			return
+		case <-timer.C:
+			t.Fatal("SDK listener did not resume after role restoration")
 		}
 	}
 }
